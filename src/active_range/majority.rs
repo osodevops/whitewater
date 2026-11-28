@@ -122,6 +122,18 @@ pub trait ReplicaTransport: Send + Sync {
         request: crate::active_range::replication::ReplicaBatchAppendRequest,
     ) -> Result<Vec<ReplicaAppendAccepted>, ReplicaTransportError>;
 
+    /// Fan out one ordered contiguous batch using a shared pre-encoded
+    /// binary wire body so the owner encodes once for all followers.
+    async fn append_batch_shared(
+        &self,
+        replica: &StorageNodeId,
+        request: &crate::active_range::replication::ReplicaBatchAppendRequest,
+        encoded_body: bytes::Bytes,
+    ) -> Result<Vec<ReplicaAppendAccepted>, ReplicaTransportError> {
+        let _ = encoded_body;
+        self.append_batch(replica, request.clone()).await
+    }
+
     async fn commit(
         &self,
         replica: &StorageNodeId,
@@ -235,6 +247,7 @@ static NEXT_GROUP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 /// that drains it runs the quorum round and reports the tail slice back.
 struct GroupSubmission {
     id: u64,
+    drained: Arc<std::sync::atomic::AtomicBool>,
     /// Held until this submission is drained — the queue-depth bound.
     _queue_permit: tokio::sync::OwnedSemaphorePermit,
     requests: Vec<super::replication::ReplicaAppendRequest>,
@@ -1092,6 +1105,7 @@ impl MajorityAppendCoordinator {
         };
         let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel();
         let my_id = NEXT_GROUP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let my_drained = Arc::new(std::sync::atomic::AtomicBool::new(false));
         // Bounded queue: the permit releases when this submission is
         // drained (dropped inside the driver), so depth is capped at
         // MAX_GROUP_QUEUE regardless of driver pacing.
@@ -1117,6 +1131,7 @@ impl MajorityAppendCoordinator {
                 .or_default()
                 .push_back(GroupSubmission {
                     id: my_id,
+                    drained: Arc::clone(&my_drained),
                     _queue_permit,
                     requests,
                     frames,
@@ -1151,6 +1166,19 @@ impl MajorityAppendCoordinator {
                 };
             }
         };
+        if my_drained.load(std::sync::atomic::Ordering::Acquire) {
+            drop(_in_flight_permit);
+            return match reply_rx.await {
+                Ok(outcome) => outcome,
+                Err(_) => Err(self.error(
+                    MajorityAppendErrorCode::LocalStorageFailure,
+                    "group-commit driver dropped the reply",
+                    true,
+                    vec![],
+                    vec![],
+                )),
+            };
+        }
         tracing::debug!(%range_id, my_id, "batch-trace permit+lock");
         let _append_guard = self.append_lock(range_id).await.lock_owned().await;
         // Drain compatible submissions FIFO — always including this one.
@@ -1161,7 +1189,7 @@ impl MajorityAppendCoordinator {
             match my_pos {
                 None => (Vec::new(), usize::MAX),
                 Some(my_pos) => {
-                    let mine_requests: Vec<_> = queue[my_pos].requests.clone();
+                    let mine_first = queue[my_pos].requests[0].clone();
                     let mut drained = Vec::new();
                     let mut frames_total = 0usize;
                     let mut bytes_total = 0usize;
@@ -1171,7 +1199,7 @@ impl MajorityAppendCoordinator {
                     let mut index = 0_usize;
                     while index < queue.len() {
                         let first = &queue[index].requests[0];
-                        let compatible = group_compatible(&mine_requests[0], first);
+                        let compatible = group_compatible(&mine_first, first);
                         let fits = compatible
                             && frames_total + queue[index].requests.len() <= MAX_GROUP_ROUND_FRAMES
                             && bytes_total
@@ -1188,7 +1216,11 @@ impl MajorityAppendCoordinator {
                                 .iter()
                                 .map(|r| r.frame.len() + 64)
                                 .sum::<usize>();
-                            drained.push(queue.remove(index).expect("queued"));
+                            let taken = queue.remove(index).expect("queued");
+                            taken
+                                .drained
+                                .store(true, std::sync::atomic::Ordering::Release);
+                            drained.push(taken);
                         } else {
                             index += 1;
                         }
@@ -1205,6 +1237,7 @@ impl MajorityAppendCoordinator {
             // An earlier driver already took this submission — the round
             // it lands in reports our slice back over the channel.
             drop(_append_guard);
+            drop(_in_flight_permit);
             return match reply_rx.await {
                 Ok(outcome) => outcome,
                 Err(_) => Err(self.error(
@@ -1278,7 +1311,31 @@ impl MajorityAppendCoordinator {
             // Writer's base once and assigns the run contiguously.
             // `None` entries (explicit-sequence merged submissions)
             // keep their supplied identity.sequence.
-            let mut minted: BTreeMap<(Uuid, u64), u64> = BTreeMap::new();
+            let mut writer_keys: Vec<(Uuid, u64)> = Vec::new();
+            for (request, pre_frame) in requests.iter().zip(merged_frames.iter()) {
+                if pre_frame.is_some() {
+                    let key = (
+                        request.identity.writer_session_id,
+                        request.identity.writer_epoch,
+                    );
+                    if !writer_keys.contains(&key) {
+                        writer_keys.push(key);
+                    }
+                }
+            }
+            let mut minted: BTreeMap<(Uuid, u64), u64> = this
+                .local
+                .next_writer_sequences(&assignment, writer_keys)
+                .await
+                .map_err(|error| {
+                    this.error(
+                        MajorityAppendErrorCode::LocalStorageFailure,
+                        format!("owner could not mint the Writer sequence: {error}"),
+                        true,
+                        vec![],
+                        vec![],
+                    )
+                })?;
             for (request, pre_frame) in requests.iter_mut().zip(merged_frames) {
                 request.ownership_epoch = assignment.ownership_epoch;
                 let Some(mut pre_frame) = pre_frame else {
@@ -1288,30 +1345,9 @@ impl MajorityAppendCoordinator {
                     request.identity.writer_session_id,
                     request.identity.writer_epoch,
                 );
-                request.identity.sequence = match minted.get(&writer_key) {
-                    Some(allocated) => *allocated,
-                    None => {
-                        let next = this
-                            .local
-                            .next_writer_sequence(
-                                &assignment,
-                                request.identity.writer_session_id,
-                                request.identity.writer_epoch,
-                            )
-                            .await
-                            .map_err(|error| {
-                                this.error(
-                                    MajorityAppendErrorCode::LocalStorageFailure,
-                                    format!("owner could not mint the Writer sequence: {error}"),
-                                    true,
-                                    vec![],
-                                    vec![],
-                                )
-                            })?;
-                        minted.insert(writer_key, next);
-                        next
-                    }
-                };
+                request.identity.sequence = *minted
+                    .get(&writer_key)
+                    .expect("writer key resolved in batch");
                 minted.insert(writer_key, request.identity.sequence + 1);
                 crate::codec::patch_producer_sequence_unchecked(
                     &mut pre_frame,
@@ -1516,12 +1552,26 @@ impl MajorityAppendCoordinator {
         let repair_a = this.repair_lock(range_id, &followers[0]).await;
         let repair_b = this.repair_lock(range_id, &followers[1]).await;
         let send_transport = this.transport.clone();
+        let shared_request = Arc::new(envelope(follower_frames, commit_hint));
+        let encoded_body: bytes::Bytes =
+            crate::active_range::replication::encode_batch_request_body(&shared_request)
+                .map_err(|error| {
+                    this.error(
+                        MajorityAppendErrorCode::LocalStorageFailure,
+                        error.to_string(),
+                        false,
+                        vec![],
+                        vec![],
+                    )
+                })?
+                .into();
         let send_to =
             |node: StorageNodeId,
              turn_permit: TurnPermit,
              lane: Arc<Semaphore>,
              repair: Arc<Mutex<()>>,
-             request: crate::active_range::replication::ReplicaBatchAppendRequest| {
+             request: Arc<crate::active_range::replication::ReplicaBatchAppendRequest>,
+             body: bytes::Bytes| {
                 let timing = &timing;
                 let requests = &requests;
                 let assignment = &assignment;
@@ -1553,8 +1603,9 @@ impl MajorityAppendCoordinator {
                     let send = tokio::spawn({
                         let transport = send_transport.clone();
                         let node = node.clone();
-                        let request = request.clone();
-                        async move { transport.append_batch(&node, request).await }
+                        let request = Arc::clone(&request);
+                        let body = body.clone();
+                        async move { transport.append_batch_shared(&node, &request, body).await }
                     });
                     // The ticket's only job was ordering send starts; release
                     // it now this send is on the wire so the next round may
@@ -1583,7 +1634,11 @@ impl MajorityAppendCoordinator {
                                 )
                                 .await
                             {
-                                Ok(()) => send_transport.append_batch(&node, request).await,
+                                Ok(()) => {
+                                    send_transport
+                                        .append_batch_shared(&node, &request, body)
+                                        .await
+                                }
                                 Err(fill_error) => Err(fill_error),
                             }
                         }
@@ -1601,14 +1656,16 @@ impl MajorityAppendCoordinator {
             send_permit_a,
             lane_a,
             repair_a,
-            envelope(follower_frames.clone(), commit_hint),
+            Arc::clone(&shared_request),
+            encoded_body.clone(),
         );
         let send_b = send_to(
             followers[1].clone(),
             send_permit_b,
             lane_b,
             repair_b,
-            envelope(follower_frames.clone(), commit_hint),
+            shared_request,
+            encoded_body,
         );
         let (first_result, second_result) = tokio::join!(send_a, send_b);
         let _sends_done = _phase_timer.elapsed();
@@ -2496,36 +2553,22 @@ impl HttpReplicaTransport {
     async fn post_batch_bytes(
         &self,
         replica: &StorageNodeId,
-        request: crate::active_range::replication::ReplicaBatchAppendRequest,
+        request: &crate::active_range::replication::ReplicaBatchAppendRequest,
     ) -> Result<crate::active_range::replication::ReplicaBatchAppendResponse, ReplicaTransportError>
     {
-        use crate::active_range::replication::{
-            encode_batch_body, ReplicaBatchAppendHeader, ReplicaBatchFrameMeta,
-        };
-        let mut frames = Vec::with_capacity(request.frames.len());
-        for frame in &request.frames {
-            frames.push(frame.frame.to_vec());
-        }
-        let header = ReplicaBatchAppendHeader {
-            feed_id: request.feed_id,
-            range_id: request.range_id,
-            generation: request.generation,
-            ownership_epoch: request.ownership_epoch,
-            append_owner: request.append_owner,
-            frames: request
-                .frames
-                .iter()
-                .map(|frame| ReplicaBatchFrameMeta {
-                    expected_position: frame.expected_position,
-                    identity: frame.identity.clone(),
-                    cursor: frame.cursor.clone(),
-                    pending_effect: frame.pending_effect,
-                })
-                .collect(),
-            commit_at: request.commit_at,
-        };
-        let body = encode_batch_body(&header, &frames)
-            .map_err(|error| ReplicaTransportError::transport(error.to_string(), false))?;
+        let body: bytes::Bytes =
+            crate::active_range::replication::encode_batch_request_body(request)
+                .map_err(|error| ReplicaTransportError::transport(error.to_string(), false))?
+                .into();
+        self.post_batch_raw_bytes(replica, body).await
+    }
+
+    async fn post_batch_raw_bytes(
+        &self,
+        replica: &StorageNodeId,
+        body: bytes::Bytes,
+    ) -> Result<crate::active_range::replication::ReplicaBatchAppendResponse, ReplicaTransportError>
+    {
         let endpoint = self.endpoints.resolve(replica).await.ok_or_else(|| {
             ReplicaTransportError::transport(
                 format!("replica {replica} has no configured endpoint"),
@@ -2585,7 +2628,25 @@ impl ReplicaTransport for HttpReplicaTransport {
         request: crate::active_range::replication::ReplicaBatchAppendRequest,
     ) -> Result<Vec<ReplicaAppendAccepted>, ReplicaTransportError> {
         let response: crate::active_range::replication::ReplicaBatchAppendResponse =
-            self.post_batch_bytes(replica, request).await?;
+            self.post_batch_bytes(replica, &request).await?;
+        match (response.results, response.error) {
+            (Some(results), _) => Ok(results),
+            (None, Some(error)) => Err(ReplicaTransportError::replica(error)),
+            (None, None) => Err(ReplicaTransportError::transport(
+                "replica returned no batch append results",
+                true,
+            )),
+        }
+    }
+
+    async fn append_batch_shared(
+        &self,
+        replica: &StorageNodeId,
+        _request: &crate::active_range::replication::ReplicaBatchAppendRequest,
+        encoded_body: bytes::Bytes,
+    ) -> Result<Vec<ReplicaAppendAccepted>, ReplicaTransportError> {
+        let response: crate::active_range::replication::ReplicaBatchAppendResponse =
+            self.post_batch_raw_bytes(replica, encoded_body).await?;
         match (response.results, response.error) {
             (Some(results), _) => Ok(results),
             (None, Some(error)) => Err(ReplicaTransportError::replica(error)),
@@ -2637,5 +2698,204 @@ impl ReplicaTransport for HttpReplicaTransport {
                 true,
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        active_range::AppendIdentity,
+        control::Command,
+        domain::StoredRecord,
+        storage::{FileLogStore, LogStore},
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    struct BarrierBatchTransport {
+        services: BTreeMap<StorageNodeId, Arc<ReplicaAppendService>>,
+        batch_calls: AtomicUsize,
+        round1_entered: tokio::sync::Notify,
+        round2_entered: tokio::sync::Notify,
+        release_round1: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl ReplicaTransport for BarrierBatchTransport {
+        async fn append(
+            &self,
+            replica: &StorageNodeId,
+            request: ReplicaAppendRequest,
+        ) -> Result<ReplicaAppendAccepted, ReplicaTransportError> {
+            self.services[replica]
+                .import_committed(request)
+                .await
+                .map_err(ReplicaTransportError::replica)
+        }
+
+        async fn append_batch(
+            &self,
+            replica: &StorageNodeId,
+            request: crate::active_range::replication::ReplicaBatchAppendRequest,
+        ) -> Result<Vec<ReplicaAppendAccepted>, ReplicaTransportError> {
+            let call = self.batch_calls.fetch_add(1, Ordering::SeqCst);
+            if call < 2 {
+                self.round1_entered.notify_waiters();
+                self.release_round1.notified().await;
+            } else {
+                self.round2_entered.notify_waiters();
+            }
+            self.services[replica]
+                .import_committed_batch(request)
+                .await
+                .map_err(ReplicaTransportError::replica)
+        }
+
+        async fn commit(
+            &self,
+            replica: &StorageNodeId,
+            request: ReplicaCommitRequest,
+        ) -> Result<ReplicaCommitAccepted, ReplicaTransportError> {
+            self.services[replica]
+                .commit(request)
+                .await
+                .map_err(ReplicaTransportError::replica)
+        }
+
+        async fn discard_pending(
+            &self,
+            replica: &StorageNodeId,
+            request: ReplicaDiscardPendingRequest,
+        ) -> Result<ReplicaDiscardPendingResponse, ReplicaTransportError> {
+            self.services[replica]
+                .discard_pending(request)
+                .await
+                .map_err(ReplicaTransportError::replica)
+        }
+    }
+    #[tokio::test]
+    async fn merged_group_round_releases_passenger_in_flight_permits() {
+        let root = tempfile::TempDir::new().unwrap();
+        let nodes = ["storage-1", "storage-2", "storage-3"]
+            .map(|node| StorageNodeId::try_new(node).unwrap());
+        let legacy: Arc<dyn LogStore> =
+            Arc::new(FileLogStore::open(root.path().join("legacy")).unwrap());
+        let control = Arc::new(
+            ControlController::open_with_storage_nodes(
+                root.path().join("catalog.json"),
+                legacy,
+                nodes.to_vec(),
+            )
+            .unwrap(),
+        );
+        let created = control
+            .execute_commands(vec![
+                Command::CreateSpace {
+                    name: "orders".to_owned(),
+                },
+                Command::CreateFeed {
+                    name: "orders.events".to_owned(),
+                    encrypted: false,
+                },
+            ])
+            .await
+            .unwrap();
+        let feed_id: Uuid =
+            serde_json::from_value(created.results[1].data["feed_id"].clone()).unwrap();
+        let assignment = control.active_range_assignment(feed_id).await.unwrap();
+        let services: BTreeMap<_, _> = assignment
+            .replicas
+            .iter()
+            .map(|node| {
+                (
+                    node.clone(),
+                    Arc::new(ReplicaAppendService::new(
+                        root.path().join(node.as_str()),
+                        node.clone(),
+                        control.clone(),
+                    )),
+                )
+            })
+            .collect();
+        let transport = Arc::new(BarrierBatchTransport {
+            services: services.clone(),
+            batch_calls: AtomicUsize::new(0),
+            round1_entered: tokio::sync::Notify::new(),
+            round2_entered: tokio::sync::Notify::new(),
+            release_round1: tokio::sync::Notify::new(),
+        });
+        let coordinator = Arc::new(MajorityAppendCoordinator::new(
+            services[&assignment.owner].clone(),
+            control.clone(),
+            transport.clone(),
+        ));
+        let make_sub = |writer_idx: u128| {
+            let writer_id = Uuid::from_u128(0x1000 + writer_idx);
+            let record = StoredRecord {
+                message_id: Uuid::from_u128(0x2000 + writer_idx),
+                producer_id: writer_id,
+                producer_sequence: 0,
+                event_time_ns: 1_000,
+                ingest_time_ns: 1_000,
+                key: format!("k-{writer_idx}").into_bytes(),
+                payload: b"payload".to_vec(),
+                metadata: BTreeMap::new(),
+            };
+            let req = ReplicaAppendRequest {
+                feed_id,
+                range_id: assignment.range_id,
+                generation: assignment.generation,
+                ownership_epoch: assignment.ownership_epoch,
+                append_owner: assignment.owner.clone(),
+                expected_position: RangePosition::new(0),
+                identity: AppendIdentity {
+                    writer_session_id: writer_id,
+                    writer_epoch: 1,
+                    sequence: 0,
+                },
+                cursor: format!("cur-{writer_idx}"),
+                frame: bytes::Bytes::new(),
+                pending_effect: None,
+            };
+            let enc = move |seq: u64| {
+                let mut rec = record;
+                rec.producer_sequence = seq;
+                crate::codec::encode_record(&rec).map(bytes::Bytes::from)
+            };
+            (vec![req], vec![enc])
+        };
+        let lock = coordinator.append_lock(assignment.range_id).await;
+        let guard = lock.lock().await;
+        let mut handles = Vec::new();
+        for idx in 1..=20_u128 {
+            let coord = Arc::clone(&coordinator);
+            let (reqs, encs) = make_sub(idx);
+            handles.push(tokio::spawn(async move {
+                coord.append_minted_batch(reqs, encs).await
+            }));
+        }
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        drop(guard);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            transport.round1_entered.notified(),
+        )
+        .await
+        .expect("round 1 entered transport");
+        let coord2 = Arc::clone(&coordinator);
+        let (reqs2, encs2) = make_sub(99);
+        let round2 = tokio::spawn(async move { coord2.append_minted_batch(reqs2, encs2).await });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            transport.round2_entered.notified(),
+        )
+        .await
+        .expect("round 2 must pipeline while round 1 is in flight");
+        transport.release_round1.notify_waiters();
+        for h in handles {
+            assert_eq!(h.await.unwrap().unwrap().len(), 1);
+        }
+        assert_eq!(round2.await.unwrap().unwrap().len(), 1);
     }
 }

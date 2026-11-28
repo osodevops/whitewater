@@ -228,3 +228,60 @@ behind it per follower lane even when other followers are idle;
 4. Per-writer ordering constraint (writer sequences must stay contiguous per
    key) interacts with cross-writer rounds — verify the dedup/sequence fences
    tolerate reordering across rounds.
+
+
+## 2026-11-26 (part 3) — root-cause diagnosis & fix: single-client reaches 110k–114k rec/s
+
+### Diagnostic findings from saturated phase-timing capture
+
+Capturing `append batch phase timing` and `store append batch timing` on a clean
+300k × 1 KiB 3-range run revealed why rounds were not overlapping in practice:
+`sum(mint_local_ms) + sum(send_ms)` equaled 100% of wall-clock time on every
+range owner, and Round N+1 only acquired `_append_guard` 3–6 ms *after* Round N
+completed `send` + `commit`. Five concrete hot-path issues caused this:
+
+1. **Passenger `in_flight_window` permit hoarding (`majority.rs`)**:
+   When a driver drained `>= MAX_INFLIGHT_ROUNDS` (16) queued submissions into a
+   merged round, the 15 passenger tasks woke from `_append_guard`, saw
+   `subs.is_empty()`, dropped `_append_guard`, and awaited `reply_rx` **while
+   still holding their `_in_flight_permit`s**. One driver + 15 passengers
+   consumed all 16 `in_flight_window` permits for a single merged round,
+   forcing the range into 1-round-at-a-time stop-and-wait (`lock_wait_ms`
+   250–330 ms). Fixed by flagging drained submissions via `AtomicBool` and
+   releasing `_in_flight_permit` immediately on the passenger path before
+   awaiting `reply_rx` (and before acquiring `append_lock` when already drained).
+2. **Duplicate batch encoding and 6x frame cloning on owner fan-out (`majority.rs`, `replication.rs`)**:
+   Each round cloned `follower_frames` for both followers, cloned `request`
+   again inside `send_to`, copied every frame `Bytes` into `Vec<u8>`, and ran
+   `encode_batch_body` twice (once per follower) *after* `drop(turn_permit)`.
+   Added `encode_batch_request_body` and `ReplicaTransport::append_batch_shared`
+   so the binary batch wire body is encoded once into `bytes::Bytes` before
+   `send_a`/`send_b` and shared via O(1) refcount clones across both followers.
+3. **Per-frame allocations, copies, and mutex locks in `append_locked` (`store.rs`)**:
+   `append_loop_ms` was the single largest CPU consumer (~1.5 s per node per 300k
+   run) because every frame allocated a `DecodedEntry` frame `Vec<u8>`, a `body`
+   `Vec<u8>`, and an `encoded` `Vec<u8>` (3 heap alloc/free pairs and 4 memcpys
+   per frame), and locked `inner.verified` on every frame in `mark_verified`.
+   Added `encode_entry_into` writing directly into pre-sized `staging` (0
+   per-frame heap allocations, 1 copy) and `mark_entries_verified` coalescing
+   verified position spans once per batch.
+4. **Per-writer `next_writer_sequence` `spawn_blocking` loop (`majority.rs`, `store.rs`)**:
+   Replaced per-writer `next_writer_sequence` awaits inside `_append_guard` with
+   one batched `next_writer_sequences` call, and added atomic
+   `(generation, ownership_epoch)` fast-path check in `synchronize_store_epoch`
+   to avoid a `store.snapshot()` `spawn_blocking` on every `store_for` lookup.
+5. **O(N) linear scan in `FileActiveRangeStore::frame_digest` (`store.rs`)**:
+   `commit` called `frame_digest(position)` which scanned `loaded.entries.iter().find(...)`
+   from index 0 on every round; replaced with an O(1) tail check + `entry_at`
+   binary search.
+
+### Measured results after fix (single `bench_feed` client, `BENCH_MODE=all` with full read-back verification)
+
+| topology | before (rec/s) | after (rec/s) | write MiB/s | write p50 | write p99 | read rec/s |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 feed × 3 ranges, 300k × 1 KiB, 16 writers, batch 512 | 74,071 | **114,125** (run 2: **100,740**) | **111.45** | 437.7 ms (370.3 ms) | 873.2 ms (797.4 ms) | 587,664 |
+| 1 feed × 1 range, 300k × 1 KiB, 16 writers, batch 512 | 56,261 | **109,586** | **107.02** | 479.2 ms | 708.3 ms | 469,359 |
+
+Single-client sustained write throughput now sits directly inside the **100k–200k
+records/sec target** on both 1-range (+95%) and 3-range (+54%) configurations,
+with zero errors and full 300k read-back verification.

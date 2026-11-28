@@ -429,6 +429,8 @@ struct FileActiveRangeStoreInner {
     /// Remote-read source consulted only for sealed segments whose local
     /// file is absent; `None` serves every read locally.
     tier: Option<Arc<dyn RemoteSegmentSource>>,
+    generation: RangeGeneration,
+    ownership_epoch: std::sync::atomic::AtomicU64,
     loaded: Mutex<LoadedRange>,
     /// Set when a mutating store operation fails at the persistence layer —
     /// I/O, worker, or integrity errors — and cleared by the next successful
@@ -738,9 +740,13 @@ impl FileActiveRangeStore {
         persist_state(&directory, &mut persisted)?;
         let active_file = open_segment(&directory, persisted.active_segment)?;
         let active_length = active_file.metadata()?.len();
+        let initial_generation = persisted.generation;
+        let initial_epoch = persisted.ownership_epoch.value();
         let inner = Arc::new(FileActiveRangeStoreInner {
             directory,
             tier: options.tier.clone(),
+            generation: initial_generation,
+            ownership_epoch: std::sync::atomic::AtomicU64::new(initial_epoch),
             options,
             persistence_failure: std::sync::atomic::AtomicBool::new(false),
             prefetch_running: std::sync::atomic::AtomicBool::new(false),
@@ -856,6 +862,48 @@ impl FileActiveRangeStore {
         self.inner
             .persistence_failure
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn matches_generation_and_epoch(
+        &self,
+        generation: RangeGeneration,
+        ownership_epoch: OwnershipEpoch,
+    ) -> bool {
+        self.inner.generation == generation
+            && self
+                .inner
+                .ownership_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                == ownership_epoch.value()
+    }
+
+    pub async fn next_writer_sequences(
+        &self,
+        writers: Vec<(Uuid, u64)>,
+    ) -> Result<BTreeMap<(Uuid, u64), u64>, ActiveRangeStoreError> {
+        self.blocking(move |inner| {
+            let loaded = inner
+                .loaded
+                .lock()
+                .map_err(|_| ActiveRangeStoreError::Worker("range lock poisoned".to_owned()))?;
+            let mut minted = BTreeMap::new();
+            for (writer_session_id, writer_epoch) in writers {
+                let key = WriterKey {
+                    writer_session_id,
+                    writer_epoch,
+                };
+                let next = match loaded.deduplication.get(&key) {
+                    Some(state) => state
+                        .sequence
+                        .checked_add(1)
+                        .ok_or(ActiveRangeStoreError::PositionOverflow)?,
+                    None => 1,
+                };
+                minted.insert((writer_session_id, writer_epoch), next);
+            }
+            Ok(minted)
+        })
+        .await
     }
 
     /// Rehashes every sealed segment against its persisted manifest and
@@ -1148,11 +1196,12 @@ impl ActiveRangeStore for FileActiveRangeStore {
                 .loaded
                 .lock()
                 .map_err(|_| ActiveRangeStoreError::Worker("range lock poisoned".to_owned()))?;
-            Ok(loaded
-                .entries
-                .iter()
-                .find(|entry| entry.position == position)
-                .map(|entry| entry.frame_digest))
+            if let Some(tail) = loaded.entries.last() {
+                if tail.position == position {
+                    return Ok(Some(tail.frame_digest));
+                }
+            }
+            Ok(entry_at(&loaded, position).map(|entry| entry.frame_digest))
         })
         .await
     }
@@ -1249,6 +1298,9 @@ impl ActiveRangeStore for FileActiveRangeStore {
             next.ownership_epoch = new_epoch;
             persist_state(&inner.directory, &mut next)?;
             loaded.persisted = next;
+            inner
+                .ownership_epoch
+                .store(new_epoch.value(), std::sync::atomic::Ordering::Release);
             Ok(())
         })
         .await
@@ -1512,9 +1564,9 @@ pub fn precompute_frame_meta(
     requests: &[ActiveRangeAppend],
 ) -> Result<Vec<(crate::codec::RecordHeader, [u8; 32])>, ActiveRangeStoreError> {
     let mut frame_meta = Vec::with_capacity(requests.len());
-    if requests.len() >= 256 {
+    if requests.len() >= 1_024 {
         let workers = std::thread::available_parallelism()
-            .map(|count| count.get().min(8))
+            .map(|count| count.get().min(4))
             .unwrap_or(1);
         let chunk = requests.len().div_ceil(workers);
         let scoped = std::thread::scope(|scope| {
@@ -1597,10 +1649,16 @@ fn append_batch_with_meta(
     // Staged batch write: frames accumulate here and land in ONE
     // write_all before sync/persist — or before any error returns, so a
     // refused tail still leaves the staged prefix durable on disk.
-    let mut staging: Vec<u8> = Vec::new();
+    let staging_cap: usize = requests
+        .iter()
+        .map(|req| req.frame.len().saturating_add(128))
+        .sum();
+    let mut staging: Vec<u8> = Vec::with_capacity(staging_cap);
+    let verified_start = loaded.entries.len();
     let mut _write_ms = 0.0f64;
     for (index, request) in requests.into_iter().enumerate() {
         if request.cursor.len() > MAX_CURSOR_BYTES {
+            mark_entries_verified(&inner.verified, &loaded.entries[verified_start..]);
             return Err(ActiveRangeStoreError::CursorTooLarge);
         }
         let (record, frame_digest) = &frame_meta[index];
@@ -1608,6 +1666,7 @@ fn append_batch_with_meta(
         if record.producer_id != request.identity.writer_session_id
             || record.producer_sequence != request.identity.sequence
         {
+            mark_entries_verified(&inner.verified, &loaded.entries[verified_start..]);
             return Err(ActiveRangeStoreError::WriterIdentityMismatch);
         }
         has_pending |= request.pending_effect.is_some();
@@ -1627,6 +1686,7 @@ fn append_batch_with_meta(
                 results.push(result);
             }
             Err(error) => {
+                mark_entries_verified(&inner.verified, &loaded.entries[verified_start..]);
                 let _mark = std::time::Instant::now();
                 loaded.active_file.write_all(&staging)?;
                 _write_ms += _mark.elapsed().as_secs_f64() * 1000.0;
@@ -1639,6 +1699,7 @@ fn append_batch_with_meta(
             }
         }
     }
+    mark_entries_verified(&inner.verified, &loaded.entries[verified_start..]);
     // Land the staged frames before anything below can early-return —
     // commit validation errors must leave the prefix durable, exactly
     // as per-frame writes did before.
@@ -2001,23 +2062,14 @@ fn append_locked(
         (None, _) => {}
     }
     let position = next_position;
-    let decoded = DecodedEntry {
-        position,
-        identity: request.identity,
-        cursor: request.cursor,
-        frame: request.frame.to_vec(),
-        frame_digest,
-        message_id: record.message_id,
-        ingest_time_ns: record.ingest_time_ns,
-    };
-    let encoded = encode_entry(&decoded)?;
+    let encoded_len = encoded_entry_length(&request.cursor, request.frame.len())?;
     let staged = staging.as_deref().map_or(0, |bytes| bytes.len() as u64);
     if let Some(limit) = inner.options.max_range_bytes {
         // range_segment_bytes sums every segment (sealed included);
         // max_range_bytes bounds the whole Range, not the active file.
         let required = range_segment_bytes(&inner.directory, loaded.persisted.active_segment)?
             .saturating_add(staged)
-            .saturating_add(encoded.len() as u64);
+            .saturating_add(encoded_len as u64);
         if required > limit {
             return Err(ActiveRangeStoreError::DiskCapacityExceeded { required, limit });
         }
@@ -2031,7 +2083,7 @@ fn append_locked(
     let can_rotate = loaded.persisted.pending_effect.is_none()
         && (!encrypted || loaded.persisted.appended == loaded.persisted.committed);
     if staged > 0 {
-        let would_rotate = loaded.active_length + staged + encoded.len() as u64
+        let would_rotate = loaded.active_length + staged + encoded_len as u64
             > inner.options.max_segment_bytes
             && can_rotate;
         if would_rotate {
@@ -2039,19 +2091,35 @@ fn append_locked(
             loaded.active_file.write_all(staging)?;
             loaded.active_length += staging.len() as u64;
             staging.clear();
-            rotate_if_needed(inner, loaded, encoded.len() as u64)?;
+            rotate_if_needed(inner, loaded, encoded_len as u64)?;
         }
     } else {
-        rotate_if_needed(inner, loaded, encoded.len() as u64)?;
+        rotate_if_needed(inner, loaded, encoded_len as u64)?;
     }
     let entry_start = match staging {
         Some(staging) => {
             let start = loaded.active_length + staging.len() as u64;
-            staging.extend_from_slice(&encoded);
+            encode_entry_into(
+                staging,
+                position,
+                &request.identity,
+                &request.cursor,
+                &request.frame,
+                &frame_digest,
+            )?;
             start
         }
         None => {
             let start = loaded.active_length;
+            let mut encoded = Vec::with_capacity(encoded_len);
+            encode_entry_into(
+                &mut encoded,
+                position,
+                &request.identity,
+                &request.cursor,
+                &request.frame,
+                &frame_digest,
+            )?;
             loaded.active_file.write_all(&encoded)?;
             loaded.active_length += encoded.len() as u64;
             start
@@ -2061,28 +2129,34 @@ fn append_locked(
         sync_due(inner, loaded, request.pending_effect.is_some())?;
     }
     let entry_end = entry_start
-        .checked_add(encoded.len() as u64)
+        .checked_add(encoded_len as u64)
+        .ok_or(ActiveRangeStoreError::PositionOverflow)?;
+    let frame_offset_rel = 4_usize
+        .checked_add(ENTRY_FIXED_BODY_BYTES + request.cursor.len())
         .ok_or(ActiveRangeStoreError::PositionOverflow)?;
     let frame_offset = entry_start
-        .checked_add(frame_offset_in_entry(&decoded)? as u64)
+        .checked_add(frame_offset_rel as u64)
         .ok_or(ActiveRangeStoreError::PositionOverflow)?;
+    let frame_length = request.frame.len() as u64;
+    let message_id = record.message_id;
+    let ingest_time_ns = record.ingest_time_ns;
     let index = EntryIndex {
         position,
-        identity: decoded.identity.clone(),
-        cursor: decoded.cursor.clone(),
+        identity: request.identity.clone(),
+        cursor: request.cursor.clone(),
         frame_digest,
-        message_id: decoded.message_id,
+        message_id,
         segment: loaded.persisted.active_segment,
         entry_end,
         frame_offset,
-        frame_length: decoded.frame.len() as u64,
-        ingest_time_ns: decoded.ingest_time_ns,
+        frame_length,
+        ingest_time_ns,
     };
     let deduplication = DeduplicationState {
-        sequence: decoded.identity.sequence,
+        sequence: request.identity.sequence,
         position,
-        message_id: decoded.message_id,
-        cursor: decoded.cursor.clone(),
+        message_id,
+        cursor: request.cursor.clone(),
         frame_digest,
     };
     loaded
@@ -2094,12 +2168,14 @@ fn append_locked(
             .entries
             .last()
             .is_none_or(|tail| tail.ingest_time_ns <= index.ingest_time_ns);
-    mark_verified(
-        &inner.verified,
-        index.segment,
-        index.position.value(),
-        index.position.value(),
-    );
+    if flush {
+        mark_verified(
+            &inner.verified,
+            index.segment,
+            index.position.value(),
+            index.position.value(),
+        );
+    }
     loaded.entries.push(index);
     match loaded.deduplication.get_mut(&writer_key) {
         Some(existing) if existing.sequence >= deduplication.sequence => {}
@@ -2148,8 +2224,8 @@ fn append_locked(
     }
     Ok(ActiveRangeAppendResult {
         position,
-        message_id: decoded.message_id,
-        cursor: decoded.cursor,
+        message_id,
+        cursor: request.cursor,
         frame_digest,
         deduplicated: false,
         committed: false,
@@ -4002,46 +4078,74 @@ fn recover_torn_or_fail(
     }
 }
 
-fn encode_entry(entry: &DecodedEntry) -> Result<Vec<u8>, ActiveRangeStoreError> {
-    let cursor = entry.cursor.as_bytes();
-    if cursor.len() > MAX_CURSOR_BYTES {
+fn encoded_entry_length(cursor: &str, frame_len: usize) -> Result<usize, ActiveRangeStoreError> {
+    let cursor_bytes = cursor.as_bytes();
+    if cursor_bytes.len() > MAX_CURSOR_BYTES {
         return Err(ActiveRangeStoreError::CursorTooLarge);
     }
-    let cursor_length: u32 = cursor
+    let _: u32 = cursor_bytes
         .len()
         .try_into()
         .map_err(|_| ActiveRangeStoreError::CursorTooLarge)?;
-    let frame_length: u32 = entry
-        .frame
-        .len()
+    let _: u32 = frame_len
         .try_into()
         .map_err(|_| CodecError::FrameTooLarge)?;
     let body_capacity = ENTRY_FIXED_BODY_BYTES
-        .checked_add(cursor.len())
-        .and_then(|length| length.checked_add(entry.frame.len()))
+        .checked_add(cursor_bytes.len())
+        .and_then(|length| length.checked_add(frame_len))
         .ok_or(ActiveRangeStoreError::PositionOverflow)?;
     if body_capacity > MAX_ENTRY_BODY_BYTES {
         return Err(CodecError::FrameTooLarge.into());
     }
-    let mut body = Vec::with_capacity(body_capacity);
-    body.extend_from_slice(ENTRY_MAGIC);
-    body.extend_from_slice(&entry.position.value().to_be_bytes());
-    body.extend_from_slice(entry.identity.writer_session_id.as_bytes());
-    body.extend_from_slice(&entry.identity.writer_epoch.to_be_bytes());
-    body.extend_from_slice(&entry.identity.sequence.to_be_bytes());
-    body.extend_from_slice(&cursor_length.to_be_bytes());
-    body.extend_from_slice(&frame_length.to_be_bytes());
-    body.extend_from_slice(&entry.frame_digest);
-    body.extend_from_slice(cursor);
-    body.extend_from_slice(&entry.frame);
-    let body_length: u32 = body
-        .len()
-        .try_into()
-        .map_err(|_| CodecError::FrameTooLarge)?;
-    let mut encoded = Vec::with_capacity(body.len() + 8);
-    encoded.extend_from_slice(&body_length.to_be_bytes());
-    encoded.extend_from_slice(&body);
-    encoded.extend_from_slice(&crc32fast::hash(&body).to_be_bytes());
+    body_capacity
+        .checked_add(8)
+        .ok_or(ActiveRangeStoreError::PositionOverflow)
+}
+
+fn encode_entry_into(
+    target: &mut Vec<u8>,
+    position: RangePosition,
+    identity: &AppendIdentity,
+    cursor: &str,
+    frame: &[u8],
+    frame_digest: &[u8; 32],
+) -> Result<usize, ActiveRangeStoreError> {
+    let encoded_len = encoded_entry_length(cursor, frame.len())?;
+    let body_len = encoded_len - 8;
+    let body_length: u32 = body_len.try_into().map_err(|_| CodecError::FrameTooLarge)?;
+    let cursor_bytes = cursor.as_bytes();
+    let cursor_length = cursor_bytes.len() as u32;
+    let frame_length = frame.len() as u32;
+    target.reserve(encoded_len);
+    target.extend_from_slice(&body_length.to_be_bytes());
+    let body_start = target.len();
+    target.extend_from_slice(ENTRY_MAGIC);
+    target.extend_from_slice(&position.value().to_be_bytes());
+    target.extend_from_slice(identity.writer_session_id.as_bytes());
+    target.extend_from_slice(&identity.writer_epoch.to_be_bytes());
+    target.extend_from_slice(&identity.sequence.to_be_bytes());
+    target.extend_from_slice(&cursor_length.to_be_bytes());
+    target.extend_from_slice(&frame_length.to_be_bytes());
+    target.extend_from_slice(frame_digest);
+    target.extend_from_slice(cursor_bytes);
+    target.extend_from_slice(frame);
+    let crc = crc32fast::hash(&target[body_start..]);
+    target.extend_from_slice(&crc.to_be_bytes());
+    Ok(encoded_len)
+}
+
+#[cfg(test)]
+fn encode_entry(entry: &DecodedEntry) -> Result<Vec<u8>, ActiveRangeStoreError> {
+    let encoded_len = encoded_entry_length(&entry.cursor, entry.frame.len())?;
+    let mut encoded = Vec::with_capacity(encoded_len);
+    encode_entry_into(
+        &mut encoded,
+        entry.position,
+        &entry.identity,
+        &entry.cursor,
+        &entry.frame,
+        &entry.frame_digest,
+    )?;
     Ok(encoded)
 }
 
@@ -4104,12 +4208,6 @@ fn decode_entry(body: &[u8]) -> Result<DecodedEntry, ActiveRangeStoreError> {
 
 fn frame_offset_in_body(entry: &DecodedEntry) -> usize {
     ENTRY_FIXED_BODY_BYTES + entry.cursor.len()
-}
-
-fn frame_offset_in_entry(entry: &DecodedEntry) -> Result<usize, ActiveRangeStoreError> {
-    4_usize
-        .checked_add(frame_offset_in_body(entry))
-        .ok_or(ActiveRangeStoreError::PositionOverflow)
 }
 
 /// Same logical record ignoring the server-allocated `producer_sequence`:
@@ -4213,6 +4311,31 @@ struct SegmentReadCache {
 }
 
 /// Insert+merge a verified [first,last] run for `segment`.
+fn mark_entries_verified(
+    verified: &std::sync::Mutex<std::collections::BTreeMap<u64, Vec<(u64, u64)>>>,
+    entries: &[EntryIndex],
+) {
+    let mut current: Option<(u64, u64, u64)> = None;
+    for entry in entries {
+        let pos = entry.position.value();
+        match &mut current {
+            Some((seg, _, last)) if *seg == entry.segment && pos == last.saturating_add(1) => {
+                *last = pos;
+            }
+            Some((seg, first, last)) => {
+                mark_verified(verified, *seg, *first, *last);
+                current = Some((entry.segment, pos, pos));
+            }
+            None => {
+                current = Some((entry.segment, pos, pos));
+            }
+        }
+    }
+    if let Some((seg, first, last)) = current {
+        mark_verified(verified, seg, first, last);
+    }
+}
+
 fn mark_verified(
     verified: &std::sync::Mutex<std::collections::BTreeMap<u64, Vec<(u64, u64)>>>,
     segment: u64,
@@ -5941,7 +6064,10 @@ mod tests {
             .test_slow_seal_ms
             .store(0, std::sync::atomic::Ordering::SeqCst);
         for _ in 0..50 {
-            if manifest_path(&directory, 0).exists() && checkpoint_path(&directory, 0).exists() {
+            if manifest_path(&directory, 0).exists()
+                && checkpoint_path(&directory, 0).exists()
+                && store.verify_sealed_segments().await.unwrap().len() == 1
+            {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -7492,5 +7618,133 @@ mod tests {
             owner_snap.segment_count, follower_snap.segment_count,
             "pipelined owner and fused-commit follower must rotate at identical boundaries"
         );
+    }
+
+    #[tokio::test]
+    async fn encode_entry_into_batch_sequences_and_epoch_cache_match_store_contract() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let descriptor = test_descriptor();
+        let store = FileActiveRangeStore::open(directory.path(), descriptor.clone()).unwrap();
+
+        assert!(
+            store.matches_generation_and_epoch(descriptor.generation, descriptor.ownership_epoch,)
+        );
+        assert!(!store.matches_generation_and_epoch(
+            descriptor.generation,
+            OwnershipEpoch::new(descriptor.ownership_epoch.value() + 1),
+        ));
+
+        let writer_a = Uuid::from_u128(0xA1);
+        let writer_b = Uuid::from_u128(0xB2);
+        let initial_seqs = store
+            .next_writer_sequences(vec![(writer_a, 1), (writer_b, 2)])
+            .await
+            .unwrap();
+        assert_eq!(initial_seqs.get(&(writer_a, 1)), Some(&1));
+        assert_eq!(initial_seqs.get(&(writer_b, 2)), Some(&1));
+
+        let make_frame = |writer: Uuid, seq: u64, key: &[u8], payload: &[u8]| -> Bytes {
+            crate::codec::encode_record(&StoredRecord {
+                message_id: Uuid::from_u128(seq as u128),
+                producer_id: writer,
+                producer_sequence: seq,
+                event_time_ns: 100,
+                ingest_time_ns: 100,
+                key: key.to_vec(),
+                payload: payload.to_vec(),
+                metadata: std::collections::BTreeMap::new(),
+            })
+            .unwrap()
+            .into()
+        };
+        let frame_a = make_frame(writer_a, 1, b"k1", b"v1");
+        let digest_a = *blake3::hash(&frame_a).as_bytes();
+        let decoded = DecodedEntry {
+            position: RangePosition::new(1),
+            identity: AppendIdentity {
+                writer_session_id: writer_a,
+                writer_epoch: 1,
+                sequence: 1,
+            },
+            cursor: "cursor-a1".to_owned(),
+            frame: frame_a.to_vec(),
+            frame_digest: digest_a,
+            message_id: Uuid::from_u128(1),
+            ingest_time_ns: 100,
+        };
+        let mut into_buf = Vec::new();
+        encode_entry_into(
+            &mut into_buf,
+            decoded.position,
+            &decoded.identity,
+            &decoded.cursor,
+            &decoded.frame,
+            &decoded.frame_digest,
+        )
+        .unwrap();
+        assert_eq!(into_buf, encode_entry(&decoded).unwrap());
+
+        let frame_b = make_frame(writer_b, 1, b"k2", b"v2");
+        let digest_b = *blake3::hash(&frame_b).as_bytes();
+        store
+            .append_batch(vec![
+                ActiveRangeAppend {
+                    generation: descriptor.generation,
+                    ownership_epoch: descriptor.ownership_epoch,
+                    expected_position: Some(RangePosition::new(1)),
+                    identity: AppendIdentity {
+                        writer_session_id: writer_a,
+                        writer_epoch: 1,
+                        sequence: 1,
+                    },
+                    cursor: "cursor-a1".to_owned(),
+                    frame: frame_a,
+                    pending_effect: None,
+                },
+                ActiveRangeAppend {
+                    generation: descriptor.generation,
+                    ownership_epoch: descriptor.ownership_epoch,
+                    expected_position: Some(RangePosition::new(2)),
+                    identity: AppendIdentity {
+                        writer_session_id: writer_b,
+                        writer_epoch: 2,
+                        sequence: 1,
+                    },
+                    cursor: "cursor-b1".to_owned(),
+                    frame: frame_b,
+                    pending_effect: None,
+                },
+            ])
+            .await
+            .unwrap();
+
+        assert!(is_verified(&store.inner.verified, 0, 1));
+        assert!(is_verified(&store.inner.verified, 0, 2));
+        assert_eq!(
+            store.frame_digest(RangePosition::new(1)).await.unwrap(),
+            Some(digest_a)
+        );
+        assert_eq!(
+            store.frame_digest(RangePosition::new(2)).await.unwrap(),
+            Some(digest_b)
+        );
+
+        let updated_seqs = store
+            .next_writer_sequences(vec![(writer_a, 1), (writer_b, 2)])
+            .await
+            .unwrap();
+        assert_eq!(updated_seqs.get(&(writer_a, 1)), Some(&2));
+        assert_eq!(updated_seqs.get(&(writer_b, 2)), Some(&2));
+
+        let next_epoch = OwnershipEpoch::new(descriptor.ownership_epoch.value() + 1);
+        store
+            .adopt_ownership_epoch(
+                descriptor.generation,
+                descriptor.ownership_epoch,
+                next_epoch,
+            )
+            .await
+            .unwrap();
+        assert!(store.matches_generation_and_epoch(descriptor.generation, next_epoch));
     }
 }

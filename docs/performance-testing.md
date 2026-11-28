@@ -939,3 +939,22 @@ range-store.
 2. Range-affine batching — SDK-side per-range batches or ingress re-batch
 3. Owner-direct writes (removes relay hop, ~17% wire + one decode/forward pass)
 4. Cursor elision in replica frames (~2% wire — opportunistic only)
+
+
+### Post-fix single-client measurements (2026-11-26)
+
+Fixing passenger `in_flight_window` permit hoarding in `majority.rs`,
+encoding the binary follower batch body once per round into shared
+`Bytes`, writing staged store entries directly into pre-allocated
+`staging` (`encode_entry_into`), coalescing `mark_verified` per batch,
+batching `next_writer_sequences` with an atomic epoch fast path in
+`synchronize_store_epoch`, and replacing the O(N) `frame_digest` scan
+with tail/binary-search lookup pushed single-client `bench_feed`
+(`BENCH_MODE=all`, 300,000 × 1 KiB records, 16 writers, batch 512,
+full read-back verification) past 100k writes/sec on both 1-range and
+3-range topologies:
+
+| topology | before (rec/s) | after (rec/s) | write MiB/s | write p50 | write p99 | read rec/s | errors |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 feed × 3 ranges | 74,071 | **114,125** (run 2: **100,740**) | **111.45** | 437.7 ms | 873.2 ms | 587,664 | 0 |
+| 1 feed × 1 range | 56,261 | **109,586** | **107.02** | 479.2 ms | 708.3 ms | 469,359 | 0 |

@@ -336,6 +336,90 @@ pub fn encode_batch_body(
     }
     Ok(body)
 }
+/// Encode a `ReplicaBatchAppendRequest` directly into the binary batch wire
+/// format without constructing intermediate `ReplicaBatchFrameMeta` or
+/// `Vec<u8>` frame copies.
+pub fn encode_batch_request_body(
+    request: &ReplicaBatchAppendRequest,
+) -> Result<Vec<u8>, ReplicaAppendError> {
+    let slim_header = ReplicaBatchAppendHeader {
+        feed_id: request.feed_id,
+        range_id: request.range_id,
+        generation: request.generation,
+        ownership_epoch: request.ownership_epoch,
+        append_owner: request.append_owner.clone(),
+        frames: Vec::new(),
+        commit_at: request.commit_at,
+    };
+    let header_json = serde_json::to_vec(&slim_header).map_err(|error| {
+        ReplicaAppendError::rejected(
+            ReplicaAppendErrorCode::InvalidFrameEncoding,
+            format!("binary batch header does not encode: {error}"),
+        )
+    })?;
+    let mut body = Vec::with_capacity(
+        4 + header_json.len()
+            + 4
+            + 64 * request.frames.len()
+            + request.frames.iter().map(|f| f.frame.len()).sum::<usize>(),
+    );
+    body.extend_from_slice(&(header_json.len() as u32).to_le_bytes());
+    body.extend_from_slice(&header_json);
+    body.extend_from_slice(&(request.frames.len() as u32).to_le_bytes());
+    let mut prev_pos: Option<u64> = None;
+    let mut prev_id: Option<&AppendIdentity> = None;
+    for frame in &request.frames {
+        let pos_val = frame.expected_position.map(RangePosition::value);
+        let pos_contig =
+            matches!((prev_pos, pos_val), (Some(p), Some(c)) if c == p.wrapping_add(1));
+        let id_contig = prev_id.is_some_and(|prev| {
+            prev.writer_session_id == frame.identity.writer_session_id
+                && prev.writer_epoch == frame.identity.writer_epoch
+                && frame.identity.sequence == prev.sequence.wrapping_add(1)
+        });
+        let mut flags = 0_u8;
+        if pos_val.is_some() {
+            flags |= 0x01;
+        }
+        if pos_contig {
+            flags |= 0x02;
+        }
+        if id_contig {
+            flags |= 0x04;
+        }
+        if frame.pending_effect.is_some() {
+            flags |= 0x08;
+        }
+        body.push(flags);
+        if let Some(pos) = pos_val.filter(|_| !pos_contig) {
+            body.extend_from_slice(&pos.to_le_bytes());
+        }
+        if !id_contig {
+            body.extend_from_slice(frame.identity.writer_session_id.as_bytes());
+            body.extend_from_slice(&frame.identity.writer_epoch.to_le_bytes());
+            body.extend_from_slice(&frame.identity.sequence.to_le_bytes());
+        }
+        let cursor_bytes = frame.cursor.as_bytes();
+        let cursor_len: u16 = cursor_bytes.len().try_into().map_err(|_| {
+            ReplicaAppendError::rejected(
+                ReplicaAppendErrorCode::InvalidFrameEncoding,
+                "binary batch cursor exceeds u16 length",
+            )
+        })?;
+        body.extend_from_slice(&cursor_len.to_le_bytes());
+        body.extend_from_slice(cursor_bytes);
+        if let Some(pending) = &frame.pending_effect {
+            body.extend_from_slice(pending.effect_id.as_bytes());
+            body.extend_from_slice(pending.subscription_id.as_bytes());
+        }
+        body.extend_from_slice(&(frame.frame.len() as u32).to_le_bytes());
+        body.extend_from_slice(&frame.frame);
+        prev_pos = pos_val;
+        prev_id = Some(&frame.identity);
+    }
+    Ok(body)
+}
+
 /// Parse the binary batch body produced by `encode_batch_body`.
 pub fn decode_batch_body(
     body: &[u8],
@@ -1039,6 +1123,18 @@ impl ReplicaAppendService {
         let store = self.store_for(assignment).await?;
         store
             .next_writer_sequence(writer_session_id, writer_epoch)
+            .await
+            .map_err(|error| ReplicaAppendError::storage(error.to_string()))
+    }
+
+    pub async fn next_writer_sequences(
+        &self,
+        assignment: &ActiveRangeAssignment,
+        writers: Vec<(Uuid, u64)>,
+    ) -> Result<std::collections::BTreeMap<(Uuid, u64), u64>, ReplicaAppendError> {
+        let store = self.store_for(assignment).await?;
+        store
+            .next_writer_sequences(writers)
             .await
             .map_err(|error| ReplicaAppendError::storage(error.to_string()))
     }
@@ -2529,6 +2625,9 @@ async fn synchronize_store_epoch(
     store: &FileActiveRangeStore,
     assignment: &ActiveRangeAssignment,
 ) -> Result<(), ReplicaAppendError> {
+    if store.matches_generation_and_epoch(assignment.generation, assignment.ownership_epoch) {
+        return Ok(());
+    }
     let snapshot = store
         .snapshot()
         .await
@@ -3314,5 +3413,28 @@ mod tests {
             Some(RangePosition::new(25))
         );
         assert!(decoded.frames[2].pending_effect.is_some());
+
+        let request = ReplicaBatchAppendRequest {
+            feed_id: header.feed_id,
+            range_id: header.range_id,
+            generation: header.generation,
+            ownership_epoch: header.ownership_epoch,
+            append_owner: header.append_owner.clone(),
+            frames: header
+                .frames
+                .iter()
+                .zip(payloads.iter())
+                .map(|(meta, payload)| ReplicaBatchFrame {
+                    expected_position: meta.expected_position,
+                    identity: meta.identity.clone(),
+                    cursor: meta.cursor.clone(),
+                    frame: payload.clone().into(),
+                    pending_effect: meta.pending_effect,
+                })
+                .collect(),
+            commit_at: header.commit_at,
+        };
+        let direct = encode_batch_request_body(&request).unwrap();
+        assert_eq!(direct, encoded);
     }
 }
