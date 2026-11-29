@@ -243,6 +243,24 @@ The eight-Node example and optional service-wide/adaptive RF controls describe d
 
 **Whitewater's pitch: build around your business data, not around partition arithmetic and replica administration.**
 
+
+---
+
+## Why Whitewater Beats Kafka: 10 Core Advantages at a Glance
+
+| # | Capability | Apache Kafka + External Ecosystem | Whitewater (Built-In) |
+|---|---|---|---|
+| **1** | **Partitionless Architecture** | Users must size partition counts up front, assign consumers to partitions, and run risky repartitioning migrations when traffic grows. | **Zero public partitions.** Create a Feed and write by business Key; internal Active Ranges split, merge, and move transparently beneath opaque Cursors. |
+| **2** | **Built-In Schema Associations & Linking** | Requires deploying and operating a separate Schema Registry cluster (Confluent / Apicurio) plus custom client serializer wiring. | **Native Schema Registry (`whitewater.schema.registry`).** Associate JSON, Avro, or Protobuf schemas directly with Feeds and StateStores (`BACKWARD` / `FORWARD` / `FULL` compatibility), link read-only shared schemas across Domains, and replicate schemas across clusters. |
+| **3** | **Built-In StateStores + Multi-Key Access** | Requires Kafka Streams + local RocksDB + changelog topics + co-partitioning, or exporting data to an external database. | **First-class replicated RF3 StateStores & Secondary Indexes.** Point lookups by primary Key plus unique and non-unique secondary keys (`addUniqueKey`, `addNonUniqueKey`, range queries) from any SDK without local state management. |
+| **4** | **No Need for Compact Topics** | Compaction (`cleanup.policy=compact`) mutates stream history and mixes event logs with key-value tables. | **One clean immutable Feed history + explicit StateStores/Indexes.** Full event history stays intact while current state is served from dedicated queryable stores. |
+| **5** | **Simpler Config — Durability as Standard** | Easy to misconfigure (`acks=1`, `min.insync.replicas=1`, unclean leader election) and silently lose acknowledged data. | **RF3 majority quorum + idempotent `request_id`, per-Key sequence, and BLAKE3 frame-digest fences are always on.** No dangerous config combinations that weaken durability. |
+| **6** | **No Consumer-Group Rebalance Storms** | Adding, removing, or stalling a consumer triggers stop-the-world group rebalances that pause processing. | **Incremental epoch-fenced small-work leases.** Workers claim, renew, release, and transfer bounded key-window leases in an RF3 shard without pausing healthy consumers. |
+| **7** | **First-Class Retries, Delay, Quarantine & Skip** | Requires DIY retry topics (`topic.retry.5s`), DLQ topics (`topic.dlq`), and custom forwarding services. | **Built into Subscriptions.** Declare `DELIVERY DELAY <dur>` and `MAX DELIVERY ATTEMPTS <n> THEN QUARANTINE|SKIP` — poison events are quarantined in-place for inspection/replay without blocking other keys. |
+| **8** | **Server-Driven Pipes & Rolling Windows in All 6 SDKs** | Stream processing is JVM-privileged (Kafka Streams / Flink); Python, Go, Node.js, C#, and Rust are second-class citizens. | **Managed Forward, Enrich, and Event-Time Rolling Windows (`SUM`/`COUNT`/`MIN`/`MAX`)** run on the Riverbed with identical semantics across Rust, Java, Python, Go, Node.js, and C# — no co-partitioning required. |
+| **9** | **Native Cross-Cluster Replication & Compliance** | Requires MirrorMaker 2 for DR and lacks per-stream cryptographic erasure or legal holds. | **Built-in Riverbed Links & Distributaries** with numeric lag reporting (`/v1/readers/frontier`), per-Feed DEK encryption with instant **`ERASE FEED`**, **Legal Holds**, and BLAKE3-verified S3 tiered storage. |
+| **10** | **Verified Faster Performance** | 77.4k–90.5k write rec/s, 315k–343k read rec/s, 1,204–1,478 ms p50 write latency (300k × 1 KiB, RF3 `acks=all`). | **Up to 114.1k write rec/s (+42%), 604.9k read rec/s (+106%), and 370–479 ms p50 write latency (~3× lower)** under identical RF3 quorum durability (see [Performance Testing](performance-testing.md)). |
+
 ## Read more
 
 - [Why Whitewater](why-whitewater.md)
