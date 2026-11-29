@@ -958,3 +958,26 @@ full read-back verification) past 100k writes/sec on both 1-range and
 |---|---:|---:|---:|---:|---:|---:|---:|
 | 1 feed × 3 ranges | 74,071 | **114,125** (run 2: **100,740**) | **111.45** | 437.7 ms | 873.2 ms | 587,664 | 0 |
 | 1 feed × 1 range | 56,261 | **109,586** | **107.02** | 479.2 ms | 708.3 ms | 469,359 | 0 |
+
+
+### Same-session result — 2026-11-26 (post passenger-permit & in-place staging fixes)
+
+Re-measured back-to-back in the same session after `8477a0e` landed. Identical
+contract: 300,000 × 1 KiB records, 16 writers, 3 Nodes / 3 brokers, RF3 quorum
+commit (`acks=all` + `enable.idempotence=true` + `min.insync.replicas=2` on
+Kafka 3.8.0; RF3 majority commit with `WHITEWATER_RANGE_SYNC_INTERVAL_MS=never`
+on Whitewater), binary transport both ways (`BENCH_BATCHED=1`, batch 512, 5 in
+flight, page 16,384), one system running at a time (`down -v` between runs).
+
+Factor = Whitewater ÷ Kafka for throughput and Kafka ÷ Whitewater for latency
+(**above 1.0x always means Whitewater is better**):
+
+| Shape | Metric | Kafka 3.8.0 (Java SDK) | Whitewater (Rust SDK) | Result | Factor |
+|---|---|---:|---:|---|---:|
+| 1 partition / 1 range | write rec/s (MiB/s) | 77,375 (75.56) | **109,586 (107.02)** | **WIN** | **1.42x** |
+| | write p50 / p95 / p99 | 1,478.0 / 2,314.4 / 2,417.5 ms | **479.2 / 661.6 / 708.3 ms** | **WIN** | **3.08x p50 (3.41x p99)** |
+| | read rec/s (MiB/s) | 343,314 (335.27) | **469,359 (458.36)** | **WIN** | **1.37x** |
+| 3 partitions / 3 ranges | write rec/s (MiB/s) | 90,479 (88.36) | **114,125 (111.45)** (run 2: **100,740**) | **WIN** | **1.26x (1.19x mid)** |
+| | write p50 / p95 / p99 | 1,204.3 / 1,739.5 / 1,845.6 ms | **437.7 / 729.6 / 873.2 ms** (run 2: **370.3 / 724.1 / 797.4 ms**) | **WIN** | **2.75–3.25x p50 (2.11–2.31x p99)** |
+| | read rec/s (MiB/s) | 315,386 (307.99) | **587,664 (573.89)** (run 2: **591,371**) | **WIN** | **1.86–1.88x** |
+| **Grand average (6 cells)** | | | | **WIN** | **~1.96x** |
