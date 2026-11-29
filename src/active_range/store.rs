@@ -523,6 +523,7 @@ struct LoadedRange {
     /// background seal artifacts). The next periodic sync syncs the
     /// directory once instead of every tick.
     directory_dirty: bool,
+    lazy_state_dirty: bool,
 }
 
 /// A remote segment fetched into the tier cache: the cache file path, its
@@ -768,6 +769,7 @@ impl FileActiveRangeStore {
                 active_length,
                 sealing: std::collections::BTreeSet::new(),
                 directory_dirty: false,
+                lazy_state_dirty: false,
             }),
             self_weak: std::sync::OnceLock::new(),
             #[cfg(test)]
@@ -1782,13 +1784,16 @@ fn append_batch_with_meta(
     let _persist_mark = std::time::Instant::now();
     loaded.persisted.deduplication = persisted_deduplication(&loaded.deduplication);
     if strict {
+        loaded.lazy_state_dirty = false;
         persist_state(&inner.directory, &mut loaded.persisted)?;
     } else if commit.is_some() {
-        // Non-strict batches without a fused commit only touched
-        // appended/flushed/dedup — all recomputed by the reopen rescan,
-        // so the lazy checkpoint is redundant write amplification
-        // (the commit that follows writes it again anyway).
-        loaded.directory_dirty |= persist_state_lazy(&inner.directory, &mut loaded.persisted)?;
+        if loaded.sync_in_flight {
+            loaded.persisted.checkpoint_seq = loaded.persisted.checkpoint_seq.saturating_add(1);
+            loaded.lazy_state_dirty = true;
+        } else {
+            loaded.lazy_state_dirty = false;
+            loaded.directory_dirty |= persist_state_lazy(&inner.directory, &mut loaded.persisted)?;
+        }
     }
     let _persist_ms = _persist_mark.elapsed().as_secs_f64() * 1000.0;
     tracing::debug!(
@@ -2283,8 +2288,15 @@ fn commit(
     // checkpoint; a plain commit's watermark is quorum-replicated
     // evidence, so the deferred mode takes the checkpoint-only write.
     if inner.options.sync_interval.is_some() && next.pending_effect.is_none() {
-        loaded.directory_dirty |= persist_state_lazy(&inner.directory, &mut next)?;
+        if loaded.sync_in_flight {
+            next.checkpoint_seq = next.checkpoint_seq.saturating_add(1);
+            loaded.lazy_state_dirty = true;
+        } else {
+            loaded.lazy_state_dirty = false;
+            loaded.directory_dirty |= persist_state_lazy(&inner.directory, &mut next)?;
+        }
     } else {
+        loaded.lazy_state_dirty = false;
         persist_state(&inner.directory, &mut next)?;
     }
     loaded.persisted = next;
@@ -5023,6 +5035,15 @@ fn sync_due(
                             });
                             if let Ok(mut loaded) = strong.loaded.lock() {
                                 loaded.sync_in_flight = false;
+                                if loaded.lazy_state_dirty {
+                                    loaded.lazy_state_dirty = false;
+                                    let dir = strong.directory.clone();
+                                    if let Ok(created) =
+                                        persist_state_lazy(&dir, &mut loaded.persisted)
+                                    {
+                                        loaded.directory_dirty |= created;
+                                    }
+                                }
                                 match outcome {
                                     Ok(()) => {
                                         loaded.last_durable_sync = std::time::Instant::now();
@@ -5147,13 +5168,14 @@ fn persist_state_lazy(
     // path ever makes — report it so the caller flags the directory
     // dirty for the next periodic sync.
     let created = !path.exists();
+    let mut encoded = encoded;
+    encoded.extend_from_slice(&checksum.to_be_bytes());
     let mut file = OpenOptions::new()
         .create(true)
         .truncate(true)
         .write(true)
         .open(&path)?;
     file.write_all(&encoded)?;
-    file.write_all(&checksum.to_be_bytes())?;
     // The in-memory state must track the written seq so the next lazy
     // checkpoint alternates slots — callers pass &loaded.persisted.
     Ok(created)

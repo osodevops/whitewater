@@ -16444,12 +16444,34 @@ async fn writer_batch_prepare(
     ))
 }
 
+fn encode_writer_batch_response_frames(response: &WriterBatchAppendResponse) -> Response {
+    let mut buf = Vec::with_capacity(40 + response.results.len() * 64);
+    buf.extend_from_slice(b"FSB1");
+    buf.extend_from_slice(&(response.results.len() as u32).to_be_bytes());
+    buf.extend_from_slice(&(response.feedback.recommended_batch_count as u32).to_be_bytes());
+    buf.extend_from_slice(&(response.feedback.recommended_batch_bytes as u32).to_be_bytes());
+    buf.extend_from_slice(&response.feedback.pressure.to_be_bytes());
+    buf.extend_from_slice(&response.feedback.retry_after_ms.to_be_bytes());
+    buf.extend_from_slice(&response.feedback.max_frame_bytes.to_be_bytes());
+    buf.push(u8::from(response.feedback.hot_key));
+    for item in &response.results {
+        buf.extend_from_slice(item.message_id.as_bytes());
+        buf.push(u8::from(item.deduplicated));
+        buf.push(u8::from(item.feedback.hot_key));
+        let cursor_bytes = item.cursor.as_bytes();
+        buf.extend_from_slice(&(cursor_bytes.len() as u16).to_be_bytes());
+        buf.extend_from_slice(cursor_bytes);
+    }
+    ([(header::CONTENT_TYPE, FRAMES_MEDIA_TYPE)], buf).into_response()
+}
+
 async fn writer_batch_append(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Json<WriterBatchAppendResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     let _timer = std::time::Instant::now();
+    let wants_binary = wants_frame_binary(&headers);
     // Content-Type selects the wire contract: the JSON request stays
     // the default, while `application/vnd.whitewater.frames` carries
     // FSA1 append frames — same records, no base64 or JSON-serde pass.
@@ -16504,7 +16526,12 @@ async fn writer_batch_append(
         ?first_request_id,
         "append-batch done"
     );
-    outcome
+    let Json(response) = outcome?;
+    if wants_binary {
+        Ok(encode_writer_batch_response_frames(&response))
+    } else {
+        Ok(Json(response).into_response())
+    }
 }
 
 async fn writer_batch_append_inner(
