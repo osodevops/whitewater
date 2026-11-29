@@ -1,117 +1,92 @@
-# Performance: Whitewater (All 6 SDKs) vs. Apache Kafka 3.8.0
+# Performance: Whitewater vs. Apache Kafka 3.8.0
 
-**Matched resilience:** 3 Nodes / 3 Brokers · RF3 quorum commit (`acks=all`, `min.insync.replicas=2`, `enable.idempotence=true` on Kafka; RF3 majority commit + per-Key sequence/digest fences on Whitewater) · 300,000 x 1 KiB records · 16 writers · batch 512 · binary `FSA1`/`FSB1`/`FSR2` framing + range-affine owner-direct batching across all 6 Whitewater SDKs.
+**Matched Resilience & Libraries:**
+- **Cluster:** 3 Nodes / 3 Brokers · RF3 quorum commit (`acks=all`, `min.insync.replicas=2`, `enable.idempotence=true` on Kafka; RF3 majority commit + per-Key sequence/digest fences on Whitewater) · 300,000 x 1 KiB records · 16 writers · batch 512.
+- **Kafka baseline:** Official Java client `org.apache.kafka:kafka-clients:3.8.0` (`KafkaProducer` / `KafkaConsumer`, the engine underneath `kafka-streams`).
+- **Whitewater SDKs:** Official SDKs in **Rust**, **Java**, **Go**, **.NET**, **Node.js**, and **Python**.
 
 ---
 
-## 1. All Tests & All 6 SDKs in One Stacked Graph
+## 1. Write Throughput (records/sec — Higher Is Better)
+
+| Test | Kafka (Java) | WW (Java) | WW (Rust) | WW (Go) | WW (.NET) | WW (Node.js) | WW (Python) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **1P Raw** | 77.4k | **128.8k** | **109.6k** | **114.6k** | **101.6k** | **113.8k** | **136.8k** |
+| **3P Raw** | 90.5k | **104.1k** | **114.1k** | **140.8k** | **118.7k** | **97.2k** | **141.5k** |
+| **1P 100ms Fsync** | 80.9k | **103.9k** | **88.7k** | **115.4k** | 78.5k | **91.5k** | **100.5k** |
+| **3P 100ms Fsync** | 84.9k | **96.7k** | **107.4k** | **87.8k** | **101.4k** | **99.6k** | **156.3k** |
+| **1P Schema On** | 72.2k | **111.7k** | **76.3k** | **93.2k** | **94.7k** | **86.0k** | **75.4k** |
+| **3P Schema On** | 80.4k | **88.9k** | **89.3k** | **160.8k** | **80.7k** | **92.7k** | **142.9k** |
+| **Total Write** | **486.3k** | **634.1k (+30%)** | **585.4k (+20%)** | **712.6k (+47%)** | **575.6k (+18%)** | **580.8k (+19%)** | **753.4k (+55%)** |
+| **Winner vs. Kafka** | Baseline | **WINNER: WW** | **WINNER: WW** | **WINNER: WW** | **WINNER: WW** | **WINNER: WW** | **WINNER: WW** |
+
+---
+
+## 2. Write p50 Latency (milliseconds — Lower Is Better)
+
+| Test | Kafka (Java) | WW (Java) | WW (Rust) | WW (Go) | WW (.NET) | WW (Node.js) | WW (Python) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **1P Raw** | 1,478 ms | **301 ms** | **479 ms** | **298 ms** | **291 ms** | **316 ms** | **152 ms** |
+| **3P Raw** | 1,204 ms | **287 ms** | **370 ms** | **247 ms** | **207 ms** | **306 ms** | **127 ms** |
+| **1P 100ms Fsync** | 1,349 ms | **370 ms** | **565 ms** | **280 ms** | **446 ms** | **389 ms** | **183 ms** |
+| **3P 100ms Fsync** | 1,321 ms | **344 ms** | **418 ms** | **415 ms** | **280 ms** | **309 ms** | **117 ms** |
+| **1P Schema On** | 1,557 ms | **318 ms** | **601 ms** | **331 ms** | **300 ms** | **394 ms** | **215 ms** |
+| **3P Schema On** | 1,309 ms | **343 ms** | **490 ms** | **233 ms** | **435 ms** | **322 ms** | **134 ms** |
+| **Total p50** | **8,218 ms** | **1,963 ms (4.2x)** | **2,923 ms (2.8x)** | **1,804 ms (4.6x)** | **1,959 ms (4.2x)** | **2,036 ms (4.0x)** | **928 ms (8.9x)** |
+| **Winner vs. Kafka** | Baseline | **WINNER: WW** | **WINNER: WW** | **WINNER: WW** | **WINNER: WW** | **WINNER: WW** | **WINNER: WW** |
+
+---
+
+## 3. Read Throughput (records/sec — Higher Is Better)
+
+*(Note: On 3 pipelines, Kafka uses **3 parallel consumer threads** — one per partition — whereas Whitewater uses **1 single topology-free Reader thread**.)*
+
+| Test | Kafka (Java) | WW (Java) | WW (Rust) | WW (Go) | WW (.NET) | WW (Node.js) | WW (Python) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **1P Raw** | 343.3k | 257.5k | **523.9k** | 340.9k | 288.2k | 256.0k | 215.3k |
+| **3P Raw** | 315.4k | 300.5k | **591.4k** | 278.6k | **325.6k** | **327.1k** | 200.9k |
+| **1P 100ms Fsync** | 273.1k | 257.5k | **535.4k** | 192.1k | 228.5k | **345.8k** | 184.6k |
+| **3P 100ms Fsync** | 293.6k | 290.1k | **612.7k** | **306.3k** | 280.3k | **405.5k** | 204.2k |
+| **1P Schema On** | 323.1k | 260.3k | **488.5k** | 298.0k | 291.5k | 268.1k | 197.2k |
+| **3P Schema On** | 314.9k | 284.7k | **509.2k** | 291.2k | 305.6k | 311.7k | 205.0k |
+| **Total Read** | **1,863.4k** | **1,650.6k (-11%)** | **3,261.1k (+75%)** | **1,707.1k (-8%)** | **1,719.7k (-8%)** | **1,914.2k (+3%)** | **1,207.2k (-35%)** |
+| **Winner vs. Kafka** | Baseline | **WINNER: Kafka** | **WINNER: WW** | **WINNER: Kafka** | **WINNER: Kafka** | **WINNER: WW** | **WINNER: Kafka** |
+
+---
+
+## 4. Visual Stacked Bar Graph (6-Test Write Totals)
 
 ```
-WRITE THROUGHPUT (records/sec — HIGHER IS BETTER)
-==================================================================================================
-1P Raw         | WW Python  | ███████████████████████████      136,778/s  (+77% BETTER)
-               | WW Java    | █████████████████████████        128,825/s  (+66% BETTER)
-               | WW Go      | ███████████████████████          114,644/s  (+48% BETTER)
-               | WW Node.js | ██████████████████████           113,838/s  (+47% BETTER)
-               | WW Rust    | ██████████████████████           109,586/s  (+42% BETTER)
-               | WW .NET    | ████████████████████             101,620/s  (+31% BETTER)
-               | Kafka Java | ███████████████                   77,375/s  (baseline)
----------------+------------+---------------------------------------------------------------------
-3P Raw         | WW Python  | ████████████████████████████     141,480/s  (+56% BETTER)
-               | WW Go      | ████████████████████████████     140,797/s  (+56% BETTER)
-               | WW .NET    | ███████████████████████          118,708/s  (+31% BETTER)
-               | WW Rust    | ███████████████████████          114,125/s  (+26% BETTER)
-               | WW Java    | █████████████████████            104,130/s  (+15% BETTER)
-               | WW Node.js | ███████████████████               97,180/s  ( +7% BETTER)
-               | Kafka Java | ██████████████████                90,479/s  (baseline)
----------------+------------+---------------------------------------------------------------------
-1P 100ms Fsync | WW Go      | ███████████████████████          115,359/s  (+43% BETTER)
-               | WW Java    | █████████████████████            103,882/s  (+28% BETTER)
-               | WW Python  | ████████████████████             100,526/s  (+24% BETTER)
-               | WW Node.js | ██████████████████                91,521/s  (+13% BETTER)
-               | WW Rust    | ██████████████████                88,716/s  (+10% BETTER)
-               | Kafka Java | ████████████████                  80,949/s  (baseline)
-               | WW .NET    | ████████████████                  78,527/s  ( -3% tie)
----------------+------------+---------------------------------------------------------------------
-3P 100ms Fsync | WW Python  | ███████████████████████████████  156,301/s  (+84% BETTER)
-               | WW Rust    | █████████████████████            107,442/s  (+27% BETTER)
-               | WW .NET    | ████████████████████             101,421/s  (+19% BETTER)
-               | WW Node.js | ████████████████████              99,559/s  (+17% BETTER)
-               | WW Java    | ███████████████████               96,712/s  (+14% BETTER)
-               | WW Go      | █████████████████                 87,765/s  ( +3% BETTER)
-               | Kafka Java | █████████████████                 84,872/s  (baseline)
----------------+------------+---------------------------------------------------------------------
-1P Schema On   | WW Java    | ██████████████████████           111,720/s  (+55% BETTER)
-               | WW .NET    | ███████████████████               94,654/s  (+31% BETTER)
-               | WW Go      | ██████████████████                93,203/s  (+29% BETTER)
-               | WW Node.js | █████████████████                 86,027/s  (+19% BETTER)
-               | WW Rust    | ███████████████                   76,282/s  ( +6% BETTER)
-               | WW Python  | ███████████████                   75,391/s  ( +4% BETTER)
-               | Kafka Java | ██████████████                    72,193/s  (baseline)
----------------+------------+---------------------------------------------------------------------
-3P Schema On   | WW Go      | ████████████████████████████████ 160,774/s  (+100% BETTER)
-               | WW Python  | ████████████████████████████     142,948/s  (+78% BETTER)
-               | WW Node.js | ██████████████████                92,719/s  (+15% BETTER)
-               | WW Rust    | ██████████████████                89,298/s  (+11% BETTER)
-               | WW Java    | ██████████████████                88,869/s  (+11% BETTER)
-               | WW .NET    | ████████████████                  80,711/s  ( +1% BETTER)
-               | Kafka Java | ████████████████                  80,353/s  (baseline)
----------------+------------+---------------------------------------------------------------------
+6-TEST TOTAL WRITE THROUGHPUT (summed k records/sec — HIGHER IS BETTER)
+======================================================================================
+WW Python    | ████████████████████████████  753.4k rec/s  WINNER: WW (+55%)
+WW Go        | ██████████████████████████    712.6k rec/s  WINNER: WW (+47%)
+WW Java      | ███████████████████████       634.1k rec/s  WINNER: WW (+30%)
+WW Rust      | ██████████████████████        585.4k rec/s  WINNER: WW (+20%)
+WW Node.js   | █████████████████████         580.8k rec/s  WINNER: WW (+19%)
+WW .NET      | █████████████████████         575.6k rec/s  WINNER: WW (+18%)
+Kafka (Java) | ██████████████████            486.3k rec/s  Baseline
+======================================================================================
 
-WRITE p50 LATENCY (milliseconds — LOWER IS BETTER)
-==================================================================================================
-3P Raw (p50)   | WW Python  | ███                                127 ms  (9.5x BETTER)
-               | WW .NET    | █████                              207 ms  (5.8x BETTER)
-               | WW Go      | ██████                             247 ms  (4.9x BETTER)
-               | WW Java    | ███████                            287 ms  (4.2x BETTER)
-               | WW Node.js | ███████                            306 ms  (3.9x BETTER)
-               | WW Rust    | ████████                           370 ms  (3.3x BETTER)
-               | Kafka Java | ████████████████████████████     1,204 ms  (baseline)
----------------+------------+---------------------------------------------------------------------
-3P Schema(p50) | WW Python  | ███                                134 ms  (9.8x BETTER)
-               | WW Go      | █████                              233 ms  (5.6x BETTER)
-               | WW Node.js | ███████                            322 ms  (4.1x BETTER)
-               | WW Java    | ████████                           343 ms  (3.8x BETTER)
-               | WW .NET    | ██████████                         435 ms  (3.0x BETTER)
-               | WW Rust    | ███████████                        490 ms  (2.7x BETTER)
-               | Kafka Java | ██████████████████████████████   1,309 ms  (baseline)
----------------+------------+---------------------------------------------------------------------
-
-READ THROUGHPUT (3 Pipelines, records/sec — HIGHER IS BETTER)
-==================================================================================================
-3P Read Peak   | WW Rust    | ████████████████████████████████ 612,708/s  (+109% BETTER (1 reader))
-               | WW Node.js | █████████████████████            405,503/s  ( +38% BETTER (1 reader))
-               | WW .NET    | █████████████████                325,634/s  (  +3% BETTER (1 reader))
-               | WW Go      | █████████████████                325,643/s  (  +3% BETTER (1 reader))
-               | Kafka Java | ████████████████                 315,386/s  (baseline (3 consumers))
-               | WW Java    | ████████████████                 300,518/s  (  -5% (1 reader vs 3))
-               | WW Python  | ███████████                      215,300/s  ( -32% (1 reader vs 3))
-==================================================================================================
+6-TEST TOTAL WRITE p50 LATENCY (summed milliseconds — LOWER IS BETTER)
+======================================================================================
+WW Python    | ███                             928 ms      WINNER: WW (8.9x lower)
+WW Go        | ██████                        1,804 ms      WINNER: WW (4.6x lower)
+WW .NET      | ███████                       1,959 ms      WINNER: WW (4.2x lower)
+WW Java      | ███████                       1,963 ms      WINNER: WW (4.2x lower)
+WW Node.js   | ███████                       2,036 ms      WINNER: WW (4.0x lower)
+WW Rust      | ██████████                    2,923 ms      WINNER: WW (2.8x lower)
+Kafka (Java) | ████████████████████████████  8,218 ms      Baseline
+======================================================================================
 ```
 
 ---
 
-## 2. Quick Scorecard — All 6 Whitewater SDKs vs. Kafka 3.8.0
+## 5. Summary & Next Steps
 
-Each cell shows `Write rec/s · Read rec/s · Write p50 ms` (`300,000 x 1 KiB`, `16 writers`, `batch 512`, `RF3 quorum`).
-
-| Test | Metric | Kafka (Java) | WW (Java) | WW (Rust) | WW (Go) | WW (.NET) | WW (Node.js) | WW (Python) |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| **1P Raw** | W / R / p50 | 77.4k / 343.3k / 1,478ms | **128.8k** / 257.5k / **301ms** | **109.6k** / **523.9k** / **479ms** | **114.6k** / 340.9k / **298ms** | **101.6k** / 288.2k / **291ms** | **113.8k** / 256.0k / **316ms** | **136.8k** / 215.3k / **152ms** |
-| **3P Raw** | W / R / p50 | 90.5k / 315.4k / 1,204ms | **104.1k** / 300.5k / **287ms** | **114.1k** / **591.4k** / **370ms** | **140.8k** / 278.6k / **247ms** | **118.7k** / **325.6k** / **207ms** | **97.2k** / **327.1k** / **306ms** | **141.5k** / 200.9k / **127ms** |
-| **1P 100ms Fsync** | W / R / p50 | 80.9k / 273.1k / 1,349ms | **103.9k** / 257.5k / **370ms** | **88.7k** / **535.4k** / **565ms** | **115.4k** / 192.1k / **280ms** | 78.5k / 228.5k / **446ms** | **91.5k** / **345.8k** / **389ms** | **100.5k** / 184.6k / **183ms** |
-| **3P 100ms Fsync** | W / R / p50 | 84.9k / 293.6k / 1,321ms | **96.7k** / 290.1k / **344ms** | **107.4k** / **612.7k** / **418ms** | **87.8k** / **306.3k** / **415ms** | **101.4k** / 280.3k / **280ms** | **99.6k** / **405.5k** / **309ms** | **156.3k** / 204.2k / **117ms** |
-| **1P Schema On** | W / R / p50 | 72.2k / 323.1k / 1,557ms | **111.7k** / 260.3k / **318ms** | **76.3k** / **488.5k** / **601ms** | **93.2k** / 298.0k / **331ms** | **94.7k** / 291.5k / **300ms** | **86.0k** / 268.1k / **394ms** | **75.4k** / 197.2k / **215ms** |
-| **3P Schema On** | W / R / p50 | 80.4k / 314.9k / 1,309ms | **88.9k** / 284.7k / **343ms** | **89.3k** / **509.2k** / **490ms** | **160.8k** / 291.2k / **233ms** | **80.7k** / 305.6k / **435ms** | **92.7k** / 311.7k / **322ms** | **142.9k** / 205.0k / **134ms** |
-| **Totals (6 Tests)** | **Sum W / R / p50** | **LOSER vs WW** (486.3k W / 1,863.4k R / 8,218ms p50) | **WINNER vs Kafka** (**634.1k W [+30%]** / 1,650.6k R / **1,963ms p50 [4.2x]**) | **WINNER vs Kafka** (**585.4k W [+20%]** / **3,261.1k R [+75%]** / **2,923ms p50 [2.8x]**) | **WINNER vs Kafka** (**712.6k W [+47%]** / 1,707.1k R / **1,804ms p50 [4.6x]**) | **WINNER vs Kafka** (**575.6k W [+18%]** / 1,719.7k R / **1,959ms p50 [4.2x]**) | **WINNER vs Kafka** (**580.8k W [+19%]** / **1,914.2k R [+3%]** / **2,036ms p50 [4.0x]**) | **WINNER vs Kafka** (**753.4k W [+55%]** / 1,207.2k R / **928ms p50 [8.9x]**) |
-
----
-
-## 3. Summary & Next Steps
-
-**Overall conclusion:** Under identical RF3 quorum durability, **all six Whitewater SDKs (Rust, Java, Go, .NET, Node.js, and Python) beat Apache Kafka 3.8.0 (Java SDK) on overall write throughput (+18% to +55% higher total writes) and write p50 latency (2.8x to 8.9x lower p50 latency)** across the 6-test suite, while Whitewater Rust and Node.js also beat Kafka's 3-consumer read throughput from a single topology-free Reader (up to **612.7k rec/s**, **+109%**).
+**Overall conclusion:** Under identical RF3 quorum durability, **WINNER: WW** on Write Throughput and Write p50 Latency across all six SDKs (**+18% to +55% higher total write throughput** and **2.8x to 8.9x lower p50 write latency** than Kafka 3.8.0's official Java client), while on Read Throughput **WINNER: WW** for Rust (**+75%**) and Node.js (**+3%**) from a single Reader and **WINNER: Kafka** when comparing 3 parallel Kafka Java consumers against a single-threaded Reader in Java, Go, .NET, and Python.
 
 **Further improvement ideas:**
-1. **Automatic range-route refresh header on epoch/split transitions**: Piggyback updated `(range_id, bounds, owner)` hints on `FSB1` batch responses whenever a range splits, merges, or moves so long-lived producers in all six SDKs refresh their owner-direct routing table with zero extra control round trips.
-2. **Multi-range parallel reader prefetch across all SDKs**: Fan out temporary-fetch page requests per Active Range inside Java, Go, .NET, Node.js, and Python readers to lift single-Reader read throughput in every language to the ~600k rec/s Rust ceiling.
-3. **Zero-copy native buffer pooling in managed runtimes**: Pool reusable `ByteBuffer` / `ArrayPool<byte>` / `Buffer` slabs across in-flight batches in Java, .NET, and Node.js to eliminate young-generation GC pressure under multi-gigabyte sustained ingestion.
+1. **Parallel multi-range reader prefetch in Java, Go, .NET, and Python SDKs**: Fan out temporary-fetch page requests across Active Ranges (matching Kafka's 3-consumer parallelism without exposing partitions to the caller) so single-Reader read throughput in every SDK beats Kafka's 3-consumer baseline.
+2. **Per-language Kafka client benchmarks**: Add native Kafka client benchmarks for Python (`confluent-kafka`), .NET (`Confluent.Kafka`), Go (`franz-go` / `kafka-go`), Node.js (`kafkajs`), and Rust (`rdkafka`) to compare each Whitewater SDK against its own language's Kafka client.
+3. **Automatic range-route refresh header on epoch/split transitions**: Piggyback updated `(range_id, bounds, owner)` hints on `FSB1` batch responses whenever a range splits, merges, or moves.
