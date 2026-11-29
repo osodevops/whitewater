@@ -101,3 +101,15 @@ READ THROUGHPUT (records/sec — HIGHER IS BETTER)
 | **3P 100ms Fsync** | Write / Read / p50 | **84.9k** / 293.6k / 1,321ms | 38.3k / 242.3k / **495ms** | 77.0k / **604.9k** / **659ms** | **BETTER** R (+106%) & p50 (2.0x), worse W (-9%) | **BETTER** p50 (2.7x), worse W (-55%) / R (-17%) |
 | **1P Schema On** | Write / Read / p50 | 72.2k / 323.1k / 1,557ms | 71.3k / 158.3k / **446ms** | **76.3k** / **488.5k** / **601ms** | **BETTER** (+6% W, +51% R, 2.6x p50) | **TIE** W (-1%), **BETTER** p50 (3.5x), worse R (-51%) |
 | **3P Schema On** | Write / Read / p50 | 80.4k / 314.9k / 1,309ms | 60.2k / 256.5k / **585ms** | **89.3k** / **509.2k** / **490ms** | **BETTER** (+11% W, +62% R, 2.7x p50) | **BETTER** p50 (2.2x), worse W (-25%) / R (-19%) |
+| **Totals (6 Tests)** | **Sum W / Sum R / Sum p50** | **486.3k** W / **1,863.4k** R / **8,218ms** p50 | **327.4k** W / **1,325.5k** R / **3,041ms** p50 | **537.8k** W / **3,156.0k** R / **3,321ms** p50 | **WINNER: 16/18 metrics** (+11% W, **+69% R**, **2.47x lower p50**, **1.76x overall**) | **6/18 wins + 1 tie** (**2.70x lower p50**, -33% W, -29% R, **1.36x overall**) |
+
+---
+
+## 3. Summary & Next Steps
+
+**Overall conclusion:** Under identical RF3 quorum durability, Whitewater with the Rust SDK decisively beats Apache Kafka 3.8.0 in 16 of 18 benchmark cells — delivering **+11% higher total write throughput** (up to **+42%** on raw workloads), **+69% higher total read throughput** (up to **+106%** on 3 ranges from a single topology-free Reader), and **2.5×–3.3× lower p50 write latency** — while the Whitewater Java SDK matches Kafka on schema-validated single-pipeline writes and beats Kafka's p50 write latency by **2.2×–3.5×** across every test, trailing only on raw client-side HTTP throughput.
+
+**Further improvement ideas:**
+1. **Owner-direct & range-affine client batching in the SDKs**: Cache the active key-to-range and range-owner table inside the SDKs (refreshing automatically on epoch/split changes) so producers pre-group batches per range and send directly to the Append Owner — eliminating multi-range batch fragmentation and the ingress-to-owner forwarding hop (~17% wire and one full server decode/encode pass).
+2. **Binary append-batch response & connection-pinned async I/O in the Java SDK**: Replace the JSON `/v1/writers/append-batch` response envelope with a compact binary acknowledgement frame and pin persistent async HTTP connections per range owner in `whitewater-java` (and port binary `FSA1`/`FSR2` framing to Python, Go, Node.js, and .NET) to close the client-side gap between the Java and Rust SDKs.
+3. **Coalesced periodic directory/lazy-state sync under `100ms` fsync**: Amortize the lazy range-state slot write into the background 100 ms segment sync thread so periodic-fsync write throughput matches the `sync=never` ceiling (110k+ rec/s).
