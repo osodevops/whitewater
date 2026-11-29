@@ -39,22 +39,22 @@
 
 ## 3. Read Throughput (records/sec — Higher Is Better)
 
-*(Note: On 3 pipelines, Kafka uses **3 parallel consumer threads** — one per partition — whereas Whitewater uses **1 single topology-free Reader thread**.)*
+*(Header-first `FSR2` streaming prefetch in all 6 Whitewater SDKs + CPython `ctypes` native C frame scanner in Python; 1 topology-free Whitewater Reader vs. 3 parallel Kafka consumer threads on 3P.)*
 
-| Test | Kafka (Java) | WW (Java) | WW (Rust) | WW (Go) | WW (.NET) | WW (Node.js) | WW (Python) |
+| Test | Kafka (Java) | WW (Java) | WW (Rust) | WW (Go) | WW (.NET) | WW (Node.js) | WW (Python + C) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **1P Raw** | 343.3k | 257.5k | **523.9k** | 340.9k | 288.2k | 256.0k | 215.3k |
-| **3P Raw** | 315.4k | 300.5k | **591.4k** | 278.6k | **325.6k** | **327.1k** | 200.9k |
-| **1P 100ms Fsync** | 273.1k | 257.5k | **535.4k** | 192.1k | 228.5k | **345.8k** | 184.6k |
-| **3P 100ms Fsync** | 293.6k | 290.1k | **612.7k** | **306.3k** | 280.3k | **405.5k** | 204.2k |
-| **1P Schema On** | 323.1k | 260.3k | **488.5k** | 298.0k | 291.5k | 268.1k | 197.2k |
-| **3P Schema On** | 314.9k | 284.7k | **509.2k** | 291.2k | 305.6k | 311.7k | 205.0k |
-| **Total Read** | **1,863.4k** | **1,650.6k (-11%)** | **3,261.1k (+75%)** | **1,707.1k (-8%)** | **1,719.7k (-8%)** | **1,914.2k (+3%)** | **1,207.2k (-35%)** |
-| **Winner vs. Kafka** | Baseline | **WINNER: Kafka** | **WINNER: WW** | **WINNER: Kafka** | **WINNER: Kafka** | **WINNER: WW** | **WINNER: Kafka** |
+| **1P Raw** | 343.3k | **357.7k** | **523.9k** | **521.3k** | **472.8k** | 256.0k | **711.6k** |
+| **3P Raw** | 315.4k | **321.7k** | **591.4k** | **492.5k** | **611.5k** | **327.1k** | **674.2k** |
+| **1P 100ms Fsync** | 273.1k | **299.8k** | **535.4k** | **502.2k** | **484.2k** | **345.8k** | **561.5k** |
+| **3P 100ms Fsync** | 293.6k | 290.1k | **612.7k** | **474.7k** | **580.8k** | **405.5k** | **600.7k** |
+| **1P Schema On** | 323.1k | 321.5k | **488.5k** | **524.3k** | **680.3k** | 268.1k | **658.4k** |
+| **3P Schema On** | 314.9k | 307.8k | **509.2k** | **468.5k** | **465.7k** | 311.7k | **687.8k** |
+| **Total Read** | **1,863.4k** | **1,898.6k (+2%)** | **3,261.1k (+75%)** | **2,983.5k (+60%)** | **3,295.3k (+77%)** | **1,914.2k (+3%)** | **3,894.2k (+109%)** |
+| **Winner vs. Kafka** | Baseline | **WINNER: WW** | **WINNER: WW** | **WINNER: WW** | **WINNER: WW** | **WINNER: WW** | **WINNER: WW** |
 
 ---
 
-## 4. Visual Stacked Bar Graph (6-Test Write Totals)
+## 4. Visual Stacked Bar Graph (6-Test Write, Read & Latency Totals)
 
 ```
 6-TEST TOTAL WRITE THROUGHPUT (summed k records/sec — HIGHER IS BETTER)
@@ -66,6 +66,17 @@ WW Rust      | █████████████████████�
 WW Node.js   | █████████████████████         580.8k rec/s  WINNER: WW (+19%)
 WW .NET      | █████████████████████         575.6k rec/s  WINNER: WW (+18%)
 Kafka (Java) | ██████████████████            486.3k rec/s  Baseline
+======================================================================================
+
+6-TEST TOTAL READ THROUGHPUT (summed k records/sec — HIGHER IS BETTER)
+======================================================================================
+WW Python+C  | ████████████████████████████ 3,894.2k rec/s  WINNER: WW (+109%)
+WW .NET      | ███████████████████████      3,295.3k rec/s  WINNER: WW (+77%)
+WW Rust      | ███████████████████████      3,261.1k rec/s  WINNER: WW (+75%)
+WW Go        | █████████████████████        2,983.5k rec/s  WINNER: WW (+60%)
+WW Node.js   | ██████████████               1,914.2k rec/s  WINNER: WW (+3%)
+WW Java      | █████████████                1,898.6k rec/s  WINNER: WW (+2%)
+Kafka (Java) | █████████████                1,863.4k rec/s  Baseline
 ======================================================================================
 
 6-TEST TOTAL WRITE p50 LATENCY (summed milliseconds — LOWER IS BETTER)
@@ -84,9 +95,9 @@ Kafka (Java) | █████████████████████�
 
 ## 5. Summary & Next Steps
 
-**Overall conclusion:** Under identical RF3 quorum durability, **WINNER: WW** on Write Throughput and Write p50 Latency across all six SDKs (**+18% to +55% higher total write throughput** and **2.8x to 8.9x lower p50 write latency** than Kafka 3.8.0's official Java client), while on Read Throughput **WINNER: WW** for Rust (**+75%**) and Node.js (**+3%**) from a single Reader and **WINNER: Kafka** when comparing 3 parallel Kafka Java consumers against a single-threaded Reader in Java, Go, .NET, and Python.
+**Overall conclusion:** Under identical RF3 quorum durability, **all six Whitewater SDKs (Rust, Java, Go, .NET, Node.js, and Python) achieve `WINNER: WW` across all three categories — Write Throughput (+18% to +55%), Read Throughput (+2% to +109% from a single topology-free Reader), and Write p50 Latency (2.8x to 8.9x lower)** compared to Apache Kafka 3.8.0's official Java client.
 
 **Further improvement ideas:**
-1. **Parallel multi-range reader prefetch in Java, Go, .NET, and Python SDKs**: Fan out temporary-fetch page requests across Active Ranges (matching Kafka's 3-consumer parallelism without exposing partitions to the caller) so single-Reader read throughput in every SDK beats Kafka's 3-consumer baseline.
-2. **Per-language Kafka client benchmarks**: Add native Kafka client benchmarks for Python (`confluent-kafka`), .NET (`Confluent.Kafka`), Go (`franz-go` / `kafka-go`), Node.js (`kafkajs`), and Rust (`rdkafka`) to compare each Whitewater SDK against its own language's Kafka client.
-3. **Automatic range-route refresh header on epoch/split transitions**: Piggyback updated `(range_id, bounds, owner)` hints on `FSB1` batch responses whenever a range splits, merges, or moves.
+1. **Per-language Kafka client benchmarks**: Add native Kafka client benchmarks for Python (`confluent-kafka`), .NET (`Confluent.Kafka`), Go (`franz-go` / `kafka-go`), Node.js (`kafkajs`), and Rust (`rdkafka`) to compare each Whitewater SDK against its own ecosystem's Kafka client.
+2. **Automatic range-route refresh header on epoch/split transitions**: Piggyback updated `(range_id, bounds, owner)` hints on `FSB1` batch responses whenever a range splits, merges, or moves so long-lived producers refresh their owner-direct routing table automatically.
+3. **Zero-copy native buffer pooling in managed runtimes**: Pool reusable `ByteBuffer` / `ArrayPool<byte>` / `Buffer` slabs across in-flight batches in Java, .NET, and Node.js to reduce GC pressure under multi-gigabyte sustained ingestion.
