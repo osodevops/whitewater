@@ -179,9 +179,10 @@ impl ReaderProgressMutation {
             && positions_ok(&self.acknowledged)
             && positions_ok(&self.delivered)
             && positions_ok(&self.previous)
-            && self.expected_cursor.as_ref().is_none_or(|expected| {
-                !expected.is_empty() && expected.len() <= 256 && expected != &self.cursor
-            })
+            && self
+                .expected_cursor
+                .as_ref()
+                .is_none_or(|expected| !expected.is_empty() && expected.len() <= 256)
     }
 }
 
@@ -525,9 +526,12 @@ impl FjallReaderProgressReplica {
             if prepared.request_id == mutation.request_id {
                 return Err(ReaderProgressJournalError::Conflict);
             }
-            // A residue from an abandoned vote: this replica is behind the
-            // quorum's committed trail and answers as a lagging witness.
-            return Err(ReaderProgressJournalError::Sequence);
+            if prepared.ownership_epoch >= mutation.ownership_epoch {
+                // A residue from an abandoned vote in the current epoch: this
+                // replica is behind the quorum's committed trail and answers as
+                // a lagging witness.
+                return Err(ReaderProgressJournalError::Sequence);
+            }
         }
         let prior_sequence = row.committed.as_ref().map_or(0, |prior| prior.sequence);
         if prior_sequence.checked_add(1) != Some(mutation.sequence) {
@@ -1346,6 +1350,44 @@ impl ReaderProgressCoordinator {
         }
         Ok(Some(prepared))
     }
+
+    /// Synchronize replicas at the current assignment epoch, healing any
+    /// replica that lagged behind a committed mutation or cutover.
+    pub async fn synchronize_placement(
+        &self,
+        _feed_id: Uuid,
+    ) -> Result<Option<ReaderProgressMutation>, ReaderProgressJournalError> {
+        let _ = self.settle_stranded_prepare().await;
+        let current = self.read_committed().await?;
+        let mut adopted = 0_usize;
+        let replies = futures_util::future::join_all(self.assignment.replicas.iter().map(|node| {
+            self.transport.adopt(
+                node,
+                self.assignment.reader_id,
+                self.assignment.ownership_epoch,
+                current.clone(),
+            )
+        }))
+        .await;
+        for (node, reply) in self.assignment.replicas.iter().zip(replies) {
+            match reply {
+                Ok(reply)
+                    if reply.replica == *node
+                        && reply.reader_id == self.assignment.reader_id
+                        && reply.ownership_epoch == self.assignment.ownership_epoch =>
+                {
+                    adopted += 1;
+                }
+                Ok(_) => return Err(ReaderProgressJournalError::InvalidAssignment),
+                Err(error) if lagging_witness(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if adopted < 2 {
+            return Err(ReaderProgressJournalError::NoQuorum);
+        }
+        Ok(current)
+    }
 }
 
 /// HTTP client for the internal reader-progress routes — mirrors
@@ -1923,5 +1965,21 @@ mod tests {
         coordinator.apply(first.clone()).await.unwrap();
         let resolved = coordinator.reconcile_retry(first.clone()).await.unwrap();
         assert!(resolved.same_identity(&first));
+
+        // Ack / reopen / cutover mutations keep the same cursor token while advancing sequence.
+        let mut acked = first.clone();
+        acked.sequence = 2;
+        acked.request_id = Uuid::from_u128(101);
+        acked.expected_cursor = Some(first.cursor.clone());
+        acked.acknowledged = first.delivered.clone();
+        coordinator.apply(acked.clone()).await.unwrap();
+        let observed_ack = coordinator.read_committed().await.unwrap().unwrap();
+        assert_eq!(observed_ack.acknowledged, first.delivered);
+        let synced = coordinator
+            .synchronize_placement(Uuid::from_u128(2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(synced.same_identity(&acked));
     }
 }

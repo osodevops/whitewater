@@ -2032,7 +2032,14 @@ impl ReplicaAppendService {
         &self,
         request: ReplicaAppendRequest,
     ) -> Result<ReplicaAppendAccepted, ReplicaAppendError> {
-        self.append_inner(request, false).await
+        self.append_inner(request, false, true).await
+    }
+
+    pub async fn append_owner_local(
+        &self,
+        request: ReplicaAppendRequest,
+    ) -> Result<ReplicaAppendAccepted, ReplicaAppendError> {
+        self.append_inner(request, false, false).await
     }
 
     /// Replay one owner-authoritative frame under the same replica fencing
@@ -2047,13 +2054,14 @@ impl ReplicaAppendService {
         &self,
         request: ReplicaAppendRequest,
     ) -> Result<ReplicaAppendAccepted, ReplicaAppendError> {
-        self.append_inner(request, true).await
+        self.append_inner(request, true, true).await
     }
 
     async fn append_inner(
         &self,
         request: ReplicaAppendRequest,
         import: bool,
+        enforce_expected_position: bool,
     ) -> Result<ReplicaAppendAccepted, ReplicaAppendError> {
         let _gate = self.append_gate(request.range_id).await.lock_owned().await;
         if self
@@ -2115,7 +2123,7 @@ impl ReplicaAppendService {
         let append = ActiveRangeAppend {
             generation: request.generation,
             ownership_epoch: request.ownership_epoch,
-            expected_position: Some(request.expected_position),
+            expected_position: enforce_expected_position.then_some(request.expected_position),
             identity: request.identity,
             cursor: request.cursor,
             frame,

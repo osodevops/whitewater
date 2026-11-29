@@ -2277,10 +2277,12 @@ impl FjallSubscriptionProgressReplica {
             if prepared.request_id == mutation.request_id {
                 return Err(SubscriptionProgressError::Conflict);
             }
-            // A residue from an abandoned vote: this replica is behind the
-            // quorum's committed trail, so it answers as a lagging witness
-            // rather than contradicting the mutation.
-            return Err(SubscriptionProgressError::Sequence);
+            if prepared.ownership_epoch >= mutation.ownership_epoch {
+                // A residue from an abandoned vote in the current epoch: this
+                // replica is behind the quorum's committed trail, so it answers
+                // as a lagging witness rather than contradicting the mutation.
+                return Err(SubscriptionProgressError::Sequence);
+            }
         }
         let prior_sequence = row.committed.as_ref().map_or(0, |prior| prior.sequence);
         if prior_sequence.checked_add(1) != Some(mutation.sequence) {

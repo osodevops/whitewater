@@ -10892,6 +10892,7 @@ async fn reader_open(
     let reader: crate::control::ReaderDefinition =
         serde_json::from_value(execution.results[0].data.clone())
             .map_err(|error| ApiError::unavailable(error.to_string()))?;
+    let _ = resolve_active_reader_frontier(&state, &reader).await;
     record_reader_traffic(
         &state,
         reader.reader_id,
@@ -10899,6 +10900,140 @@ async fn reader_open(
         0,
     );
     Ok(Json(reader_session_response(reader)))
+}
+
+async fn reader_progress_coordinator_if_ready(
+    state: &AppState,
+    reader_id: Uuid,
+) -> Result<
+    Option<(
+        crate::reader_progress::ReaderProgressCoordinator,
+        crate::reader_progress::ReaderProgressAssignment,
+    )>,
+    ApiError,
+> {
+    if state.reader_progress.is_none() {
+        return Ok(None);
+    }
+    let Some(assignment) = state
+        .control
+        .active_reader_progress_assignment_by_id(reader_id)
+        .await
+    else {
+        return Ok(None);
+    };
+    for node in assignment.replicas.iter() {
+        if state.control_endpoints.resolve(node).await.is_none() {
+            return Ok(None);
+        }
+    }
+    let transport = match &state.internal_mtls {
+        Some(material) => crate::reader_progress::HttpReaderProgressTransport::new_mtls(
+            assignment.clone(),
+            state.control_endpoints.as_ref().clone(),
+            &material.ca_pem,
+            &material.identity_pem,
+            Duration::from_secs(5),
+        )
+        .map_err(|_| ApiError::unavailable("Reader progress mTLS transport failed to build"))?,
+        None => {
+            let Some(key) = state.internal_key.as_ref() else {
+                return Ok(None);
+            };
+            crate::reader_progress::HttpReaderProgressTransport::new(
+                assignment.clone(),
+                state.control_endpoints.as_ref().clone(),
+                key.clone(),
+                Duration::from_secs(5),
+            )
+            .map_err(|_| ApiError::unavailable("Reader progress transport failed to build"))?
+        }
+    };
+    Ok(Some((
+        crate::reader_progress::ReaderProgressCoordinator::new(
+            assignment.clone(),
+            std::sync::Arc::new(transport),
+        ),
+        assignment,
+    )))
+}
+
+async fn resolve_active_reader_frontier(
+    state: &AppState,
+    reader: &crate::control::ReaderDefinition,
+) -> Option<crate::control::ReaderFrontier> {
+    let catalog_frontier = state.control.active_reader_frontier(reader.reader_id).await;
+    let Ok(Some((coordinator, assignment))) =
+        reader_progress_coordinator_if_ready(state, reader.reader_id).await
+    else {
+        return catalog_frontier;
+    };
+    let _ = coordinator.settle_stranded_prepare().await;
+    let Ok(committed) = coordinator.read_committed().await else {
+        return catalog_frontier;
+    };
+    match (committed, &catalog_frontier) {
+        (Some(row), Some(cf))
+            if row.delivered == cf.delivered && row.acknowledged == cf.acknowledged =>
+        {
+            Some(crate::control::ReaderFrontier {
+                acknowledged: row.acknowledged,
+                delivered: row.delivered,
+                previous: row.previous,
+                last_fetch_limit: row.last_fetch_limit,
+                last_fetch_retry_after_ms: row.last_fetch_retry_after_ms,
+                last_fetch_request_id: row.last_fetch_request_id,
+            })
+        }
+        (prior, Some(cf)) => {
+            if let Some(cursor) = reader
+                .delivered_cursor
+                .clone()
+                .or_else(|| reader.acknowledged_cursor.clone())
+                .filter(|c| !c.is_empty())
+            {
+                let sequence = prior
+                    .as_ref()
+                    .map_or(1, |row| row.sequence.saturating_add(1));
+                let expected_cursor = prior.as_ref().map(|row| row.cursor.clone());
+                let session_epoch = reader
+                    .session_epoch
+                    .max(prior.as_ref().map_or(1, |row| row.session_epoch).max(1));
+                let mutation = crate::reader_progress::ReaderProgressMutation {
+                    reader_id: reader.reader_id,
+                    feed_id: reader.feed_id,
+                    ownership_epoch: assignment.ownership_epoch,
+                    sequence,
+                    request_id: deterministic_uuid(
+                        reader.reader_id,
+                        &format!("reader-progress-sync:{sequence}:{cursor}:{session_epoch}"),
+                    ),
+                    expected_cursor,
+                    cursor,
+                    session_epoch,
+                    acknowledged: cf.acknowledged.clone(),
+                    delivered: cf.delivered.clone(),
+                    previous: cf.previous.clone(),
+                    last_fetch_limit: cf.last_fetch_limit,
+                    last_fetch_retry_after_ms: cf.last_fetch_retry_after_ms,
+                    last_fetch_request_id: cf.last_fetch_request_id,
+                };
+                if coordinator.apply(mutation.clone()).await.is_err() {
+                    let _ = coordinator.reconcile_retry(mutation).await;
+                }
+            }
+            catalog_frontier
+        }
+        (Some(row), None) => Some(crate::control::ReaderFrontier {
+            acknowledged: row.acknowledged,
+            delivered: row.delivered,
+            previous: row.previous,
+            last_fetch_limit: row.last_fetch_limit,
+            last_fetch_retry_after_ms: row.last_fetch_retry_after_ms,
+            last_fetch_request_id: row.last_fetch_request_id,
+        }),
+        (None, None) => None,
+    }
 }
 
 /// Fold one served named-Reader session request into Node-local demand
@@ -10962,9 +11097,7 @@ async fn replay_reader_fetch(
             "Reader fetch request already delivered; reopen the session to replay unacknowledged progress",
         )
     };
-    let frontier = state
-        .control
-        .active_reader_frontier(reader.reader_id)
+    let frontier = resolve_active_reader_frontier(state, reader)
         .await
         .filter(|value| value.last_fetch_request_id == Some(request.request_id))
         .ok_or_else(reopen)?;
@@ -11176,7 +11309,7 @@ async fn reader_fetch(
     if !reader.session_active || reader.session_epoch != request.session_epoch {
         return Err(ApiError::bad_request("Reader session is stale or inactive"));
     }
-    let frontier = state.control.active_reader_frontier(reader.reader_id).await;
+    let frontier = resolve_active_reader_frontier(&state, &reader).await;
     if frontier
         .as_ref()
         .and_then(|value| value.last_fetch_request_id)
@@ -11275,7 +11408,7 @@ async fn reader_fetch(
     // concurrent commit still fences after the bound.
     let mut stale_delivery_attempts = 0;
     let (frames, delivered_cursor, page_bytes) = loop {
-        let frontier = state.control.active_reader_frontier(reader.reader_id).await;
+        let frontier = resolve_active_reader_frontier(&state, &reader).await;
         if frontier
             .as_ref()
             .and_then(|value| value.last_fetch_request_id)
@@ -11430,6 +11563,9 @@ async fn reader_fetch(
                     &positions,
                     request.request_id,
                 )?;
+                let mut synced_reader = reader.clone();
+                synced_reader.delivered_cursor = Some(persisted_token.clone());
+                let _ = resolve_active_reader_frontier(&state, &synced_reader).await;
             } else {
                 // A duplicate request ID replays the originally applied
                 // result: if the persisted delivery differs from the page
@@ -11563,7 +11699,7 @@ async fn reader_frontier_report(
         .ok_or_else(|| ApiError::unavailable("Reader Feed is not applied on this Node"))?;
     authorize_namespace(&state, &headers, &feed.name, PermissionAction::Read)?;
     let assignments = read_placement(&state, reader.feed_id, &feed.name).await?;
-    let frontier = state.control.active_reader_frontier(reader.reader_id).await;
+    let frontier = resolve_active_reader_frontier(&state, &reader).await;
     let mut ranges = Vec::with_capacity(assignments.len());
     let mut committed_total = 0_u64;
     let mut unacknowledged = 0_u64;
@@ -11656,6 +11792,7 @@ async fn reader_ack(
     let reader: crate::control::ReaderDefinition =
         serde_json::from_value(execution.results[0].data.clone())
             .map_err(|error| ApiError::unavailable(error.to_string()))?;
+    let _ = resolve_active_reader_frontier(&state, &reader).await;
     state.reader_pacing.observe_ack(reader.reader_id);
     record_reader_traffic(
         &state,
@@ -13123,6 +13260,15 @@ async fn admin_split_range(
         unfreeze_split_nodes(&state, &plan, &source_assignment, key).await;
         return Err(ApiError::unavailable(error.to_string()));
     }
+    for snapshot in &snapshots {
+        if let Some(fresh) = state
+            .control
+            .active_reader_by_name(&snapshot.reader.name)
+            .await
+        {
+            let _ = resolve_active_reader_frontier(&state, &fresh).await;
+        }
+    }
     // The progress shards are a separate quorum, so committed Subscription
     // frontiers apply after activation from the pending translation records
     // the command just committed; a failure stalls that Subscription
@@ -13808,6 +13954,15 @@ async fn admin_merge_ranges(
         }])
         .await
         .map_err(|error| ApiError::unavailable(error.to_string()))?;
+    for snapshot in &snapshots {
+        if let Some(fresh) = state
+            .control
+            .active_reader_by_name(&snapshot.reader.name)
+            .await
+        {
+            let _ = resolve_active_reader_frontier(&state, &fresh).await;
+        }
+    }
     // Same post-activation apply as the split path: the pending translation
     // records committed with the activation drive the progress-shard writes,
     // Cursor-CAS fencing keeps acknowledged work from rewinding, and a later
@@ -17381,7 +17536,17 @@ async fn owner_append_local(
         let mut replica_request = replica_request;
         replica_request.frame = encode_with_sequence(request.sequence)
             .map_err(|error| ApiError::bad_request(error.to_string()))?;
-        coordinator.append(replica_request).await
+        match detached_owner_work(async move { coordinator.append(replica_request).await }).await {
+            Ok(result) => result,
+            Err(error) => Err(crate::active_range::MajorityAppendError {
+                code: crate::active_range::MajorityAppendErrorCode::LocalStorageFailure,
+                message: error.message,
+                retryable: true,
+                durable_replicas: vec![],
+                commit_evidence: vec![],
+                pending_effect: None,
+            }),
+        }
     }
     .map_err(|error| {
         let occupant = error.pending_effect.clone();

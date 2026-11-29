@@ -720,18 +720,22 @@ impl MajorityAppendCoordinator {
                 )
             })?;
         }
-        let local = self.local.append(request.clone()).await.map_err(|error| {
-            if error.code == ReplicaAppendErrorCode::PendingEffectOccupied {
-                return self.occupied_error(error.pending_effect.map(|boxed| *boxed));
-            }
-            self.error(
-                MajorityAppendErrorCode::LocalStorageFailure,
-                error.to_string(),
-                error.retryable,
-                vec![],
-                vec![],
-            )
-        })?;
+        let local = self
+            .local
+            .append_owner_local(request.clone())
+            .await
+            .map_err(|error| {
+                if error.code == ReplicaAppendErrorCode::PendingEffectOccupied {
+                    return self.occupied_error(error.pending_effect.map(|boxed| *boxed));
+                }
+                self.error(
+                    MajorityAppendErrorCode::LocalStorageFailure,
+                    error.to_string(),
+                    error.retryable,
+                    vec![],
+                    vec![],
+                )
+            })?;
         // The frame's true position is where the local append landed it; a
         // retried request deduplicates to an earlier position than the
         // pre-allocation tip, and replicas must be offered that position.
@@ -2897,5 +2901,183 @@ mod tests {
             assert_eq!(h.await.unwrap().unwrap().len(), 1);
         }
         assert_eq!(round2.await.unwrap().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn follower_uncommitted_orphan_at_different_position_or_digest_reconciles_on_append() {
+        let root = tempfile::TempDir::new().unwrap();
+        let nodes = ["storage-1", "storage-2", "storage-3"]
+            .map(|node| StorageNodeId::try_new(node).unwrap());
+        let legacy: Arc<dyn LogStore> =
+            Arc::new(FileLogStore::open(root.path().join("legacy")).unwrap());
+        let control = Arc::new(
+            ControlController::open_with_storage_nodes(
+                root.path().join("catalog.json"),
+                legacy,
+                nodes.to_vec(),
+            )
+            .unwrap(),
+        );
+        let created = control
+            .execute_commands(vec![
+                Command::CreateSpace {
+                    name: "orders".to_owned(),
+                },
+                Command::CreateFeed {
+                    name: "orders.events".to_owned(),
+                    encrypted: false,
+                },
+            ])
+            .await
+            .unwrap();
+        let feed_id: Uuid =
+            serde_json::from_value(created.results[1].data["feed_id"].clone()).unwrap();
+        let assignment = control.active_range_assignment(feed_id).await.unwrap();
+        let services: BTreeMap<_, _> = assignment
+            .replicas
+            .iter()
+            .map(|node| {
+                (
+                    node.clone(),
+                    Arc::new(ReplicaAppendService::new(
+                        root.path().join(node.as_str()),
+                        node.clone(),
+                        control.clone(),
+                    )),
+                )
+            })
+            .collect();
+        let follower_id = assignment
+            .replicas
+            .iter()
+            .find(|node| **node != assignment.owner)
+            .unwrap()
+            .clone();
+
+        // Seed a stale uncommitted frame for writer W / cursor-target at position 1 on follower_id
+        // with an older ingest_time_ns (simulating an aborted attempt before another record took position 1).
+        let writer_target = Uuid::from_u128(0xBEEF);
+        let stale_record = StoredRecord {
+            message_id: Uuid::from_u128(0xABCD),
+            producer_id: writer_target,
+            producer_sequence: 1,
+            event_time_ns: 2_000,
+            ingest_time_ns: 2_001,
+            key: b"order-2".to_vec(),
+            payload: b"event-2".to_vec(),
+            metadata: BTreeMap::new(),
+        };
+        services[&follower_id]
+            .append(ReplicaAppendRequest {
+                feed_id,
+                range_id: assignment.range_id,
+                generation: assignment.generation,
+                ownership_epoch: assignment.ownership_epoch,
+                append_owner: assignment.owner.clone(),
+                expected_position: RangePosition::new(1),
+                identity: AppendIdentity {
+                    writer_session_id: writer_target,
+                    writer_epoch: 1,
+                    sequence: 1,
+                },
+                cursor: "cursor-target".to_owned(),
+                frame: crate::codec::encode_record(&stale_record).unwrap().into(),
+                pending_effect: None,
+            })
+            .await
+            .unwrap();
+
+        let transport = Arc::new(BarrierBatchTransport {
+            services: services.clone(),
+            batch_calls: AtomicUsize::new(10),
+            round1_entered: tokio::sync::Notify::new(),
+            round2_entered: tokio::sync::Notify::new(),
+            release_round1: tokio::sync::Notify::new(),
+        });
+        let coordinator = MajorityAppendCoordinator::new(
+            services[&assignment.owner].clone(),
+            control.clone(),
+            transport,
+        );
+
+        // Position 1 commits a different record across the quorum (truncating follower_id's stale position 1).
+        let writer_first = Uuid::from_u128(0xCAFE);
+        let first_record = StoredRecord {
+            message_id: Uuid::from_u128(0x1111),
+            producer_id: writer_first,
+            producer_sequence: 1,
+            event_time_ns: 1_000,
+            ingest_time_ns: 1_001,
+            key: b"order-1".to_vec(),
+            payload: b"event-1".to_vec(),
+            metadata: BTreeMap::new(),
+        };
+        let first_res = coordinator
+            .append(ReplicaAppendRequest {
+                feed_id,
+                range_id: assignment.range_id,
+                generation: assignment.generation,
+                ownership_epoch: assignment.ownership_epoch,
+                append_owner: assignment.owner.clone(),
+                expected_position: RangePosition::new(0),
+                identity: AppendIdentity {
+                    writer_session_id: writer_first,
+                    writer_epoch: 1,
+                    sequence: 1,
+                },
+                cursor: "cursor-first".to_owned(),
+                frame: crate::codec::encode_record(&first_record).unwrap().into(),
+                pending_effect: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(first_res.position, RangePosition::new(1));
+        assert_eq!(first_res.durable_replicas.len(), 3);
+
+        // Also test when follower_id holds a stale uncommitted attempt at position 2 with older ingest_time_ns:
+        services[&follower_id]
+            .append(ReplicaAppendRequest {
+                feed_id,
+                range_id: assignment.range_id,
+                generation: assignment.generation,
+                ownership_epoch: assignment.ownership_epoch,
+                append_owner: assignment.owner.clone(),
+                expected_position: RangePosition::new(2),
+                identity: AppendIdentity {
+                    writer_session_id: writer_target,
+                    writer_epoch: 1,
+                    sequence: 1,
+                },
+                cursor: "cursor-target".to_owned(),
+                frame: crate::codec::encode_record(&stale_record).unwrap().into(),
+                pending_effect: None,
+            })
+            .await
+            .unwrap();
+
+        // Owner now appends cursor-target at position 2 with a fresh ingest_time_ns (2_999 != 2_001).
+        let mut fresh_record = stale_record;
+        fresh_record.ingest_time_ns = 2_999;
+        let second_res = coordinator
+            .append(ReplicaAppendRequest {
+                feed_id,
+                range_id: assignment.range_id,
+                generation: assignment.generation,
+                ownership_epoch: assignment.ownership_epoch,
+                append_owner: assignment.owner.clone(),
+                expected_position: RangePosition::new(0),
+                identity: AppendIdentity {
+                    writer_session_id: writer_target,
+                    writer_epoch: 1,
+                    sequence: 1,
+                },
+                cursor: "cursor-target".to_owned(),
+                frame: crate::codec::encode_record(&fresh_record).unwrap().into(),
+                pending_effect: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(second_res.position, RangePosition::new(2));
+        assert_eq!(second_res.durable_replicas.len(), 3);
     }
 }

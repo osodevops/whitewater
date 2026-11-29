@@ -54,6 +54,29 @@ public final class BenchKafka {
         return sorted.get(Math.min(index, sorted.size()) - 1);
     }
 
+
+    static byte[] buildSchemaPayload(int bytes) {
+        String prefix = "{\"id\":\"ord-000001\",\"amount\":125.5,\"currency\":\"EUR\",\"pad\":\"";
+        String suffix = "\"}";
+        int padLen = Math.max(0, bytes - prefix.length() - suffix.length());
+        StringBuilder sb = new StringBuilder(bytes);
+        sb.append(prefix);
+        for (int i = 0; i < padLen; i++) sb.append('a');
+        sb.append(suffix);
+        return sb.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    static void validateSchemaPayload(byte[] payload) {
+        String s = new String(payload, java.nio.charset.StandardCharsets.UTF_8).trim();
+        if (!s.startsWith("{") || !s.endsWith("}")) {
+            throw new IllegalArgumentException("schema validation failed: not a JSON object");
+        }
+        if (!s.contains("\"id\":\"") || !s.contains("\"amount\":")
+                || !s.contains("\"currency\":\"") || !s.contains("\"pad\":\"")) {
+            throw new IllegalArgumentException("schema validation failed: missing required field");
+        }
+    }
+
     static void write(String bootstrap, String topic, long records, int bytes,
                       int writers, int partitions) throws Exception {
         Properties props = new Properties();
@@ -71,8 +94,13 @@ public final class BenchKafka {
         ConcurrentLinkedQueue<Double> latencies = new ConcurrentLinkedQueue<>();
         AtomicLong acknowledged = new AtomicLong();
         AtomicLong errors = new AtomicLong();
+        final boolean useSchema = envInt("BENCH_SCHEMA", 0) != 0;
         byte[] payload = new byte[bytes];
-        for (int i = 0; i < bytes; i++) payload[i] = (byte) 0xAB;
+        if (useSchema) {
+            payload = buildSchemaPayload(bytes);
+        } else {
+            for (int i = 0; i < bytes; i++) payload[i] = (byte) 0xAB;
+        }
 
         long base = records / writers;
         long extra = records % writers;
@@ -90,6 +118,9 @@ public final class BenchKafka {
                         byte[] key = String.format("key-%012d", index).getBytes();
                         int partition = (int) (index % partitions);
                         long start = System.nanoTime();
+                        if (useSchema) {
+                            validateSchemaPayload(recordPayload);
+                        }
                         producer.send(
                             new ProducerRecord<>(topic, partition, null, key, recordPayload),
                             (meta, error) -> {

@@ -1859,13 +1859,9 @@ fn append_locked(
     // occupants at or below the committed boundary still refuse through
     // PositionConflict.
     if let Some(supplied) = request.expected_position {
-        if supplied.value() > loaded.persisted.committed {
-            // `entries` is dense and position-ordered for the active
-            // segment — a binary search finds the supplied position's
-            // occupant directly instead of scanning the whole tail per
-            // frame (O(range entries) per frame degraded fused batches
-            // quadratically as the range grew).
-            let superseded = loaded
+        let committed = loaded.persisted.committed;
+        let occupant_superseded = supplied.value() > committed
+            && loaded
                 .entries
                 .binary_search_by_key(&supplied.value(), |entry| entry.position.value())
                 .ok()
@@ -1873,14 +1869,32 @@ fn append_locked(
                     let entry = &loaded.entries[index];
                     entry.identity != request.identity || entry.frame_digest != frame_digest
                 });
-            if superseded {
-                truncate_uncommitted_locked(
-                    inner,
-                    loaded,
-                    request.generation,
-                    request.ownership_epoch,
-                )?;
-            }
+        let digest_superseded = loaded
+            .digest_positions
+            .get(&frame_digest)
+            .is_some_and(|pos| pos.value() > committed && *pos != supplied);
+        let cursor_superseded = loaded
+            .cursor_positions
+            .get(&request.cursor)
+            .is_some_and(|pos| {
+                pos.value() > committed
+                    && (*pos != supplied
+                        || entry_at(loaded, *pos)
+                            .is_none_or(|entry| entry.frame_digest != frame_digest))
+            });
+        let writer_superseded = !import
+            && loaded.deduplication.get(&writer_key).is_some_and(|prev| {
+                prev.sequence == request.identity.sequence
+                    && prev.position.value() > committed
+                    && (prev.position != supplied || prev.frame_digest != frame_digest)
+            });
+        if occupant_superseded || digest_superseded || cursor_superseded || writer_superseded {
+            truncate_uncommitted_locked(
+                inner,
+                loaded,
+                request.generation,
+                request.ownership_epoch,
+            )?;
         }
     }
     let next_position = RangePosition::new(
@@ -1980,7 +1994,7 @@ fn append_locked(
                 position: landed_position,
                 message_id: landed_message_id,
                 cursor: landed_cursor.clone(),
-                frame_digest,
+                frame_digest: landed_digest,
             };
             let advanced = loaded
                 .deduplication
