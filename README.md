@@ -232,3 +232,7 @@ Without a host Rust toolchain:
 ```bash
 docker run --rm -v "$PWD:/workspace" -w /workspace rust:1.90-bookworm cargo test --all-targets
 ```
+
+## License
+
+Apache-2.0 — Copyright 2026 Finnstream Oy. See [LICENSE](LICENSE).
