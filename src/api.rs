@@ -10962,78 +10962,26 @@ async fn resolve_active_reader_frontier(
     state: &AppState,
     reader: &crate::control::ReaderDefinition,
 ) -> Option<crate::control::ReaderFrontier> {
-    let catalog_frontier = state.control.active_reader_frontier(reader.reader_id).await;
-    let Ok(Some((coordinator, assignment))) =
+    if let Some(cf) = state.control.active_reader_frontier(reader.reader_id).await {
+        return Some(cf);
+    }
+    let Ok(Some((coordinator, _assignment))) =
         reader_progress_coordinator_if_ready(state, reader.reader_id).await
     else {
-        return catalog_frontier;
+        return None;
     };
     let _ = coordinator.settle_stranded_prepare().await;
-    let Ok(committed) = coordinator.read_committed().await else {
-        return catalog_frontier;
+    let Ok(Some(row)) = coordinator.read_committed().await else {
+        return None;
     };
-    match (committed, &catalog_frontier) {
-        (Some(row), Some(cf))
-            if row.delivered == cf.delivered && row.acknowledged == cf.acknowledged =>
-        {
-            Some(crate::control::ReaderFrontier {
-                acknowledged: row.acknowledged,
-                delivered: row.delivered,
-                previous: row.previous,
-                last_fetch_limit: row.last_fetch_limit,
-                last_fetch_retry_after_ms: row.last_fetch_retry_after_ms,
-                last_fetch_request_id: row.last_fetch_request_id,
-            })
-        }
-        (prior, Some(cf)) => {
-            if let Some(cursor) = reader
-                .delivered_cursor
-                .clone()
-                .or_else(|| reader.acknowledged_cursor.clone())
-                .filter(|c| !c.is_empty())
-            {
-                let sequence = prior
-                    .as_ref()
-                    .map_or(1, |row| row.sequence.saturating_add(1));
-                let expected_cursor = prior.as_ref().map(|row| row.cursor.clone());
-                let session_epoch = reader
-                    .session_epoch
-                    .max(prior.as_ref().map_or(1, |row| row.session_epoch).max(1));
-                let mutation = crate::reader_progress::ReaderProgressMutation {
-                    reader_id: reader.reader_id,
-                    feed_id: reader.feed_id,
-                    ownership_epoch: assignment.ownership_epoch,
-                    sequence,
-                    request_id: deterministic_uuid(
-                        reader.reader_id,
-                        &format!("reader-progress-sync:{sequence}:{cursor}:{session_epoch}"),
-                    ),
-                    expected_cursor,
-                    cursor,
-                    session_epoch,
-                    acknowledged: cf.acknowledged.clone(),
-                    delivered: cf.delivered.clone(),
-                    previous: cf.previous.clone(),
-                    last_fetch_limit: cf.last_fetch_limit,
-                    last_fetch_retry_after_ms: cf.last_fetch_retry_after_ms,
-                    last_fetch_request_id: cf.last_fetch_request_id,
-                };
-                if coordinator.apply(mutation.clone()).await.is_err() {
-                    let _ = coordinator.reconcile_retry(mutation).await;
-                }
-            }
-            catalog_frontier
-        }
-        (Some(row), None) => Some(crate::control::ReaderFrontier {
-            acknowledged: row.acknowledged,
-            delivered: row.delivered,
-            previous: row.previous,
-            last_fetch_limit: row.last_fetch_limit,
-            last_fetch_retry_after_ms: row.last_fetch_retry_after_ms,
-            last_fetch_request_id: row.last_fetch_request_id,
-        }),
-        (None, None) => None,
-    }
+    Some(crate::control::ReaderFrontier {
+        acknowledged: row.acknowledged,
+        delivered: row.delivered,
+        previous: row.previous,
+        last_fetch_limit: row.last_fetch_limit,
+        last_fetch_retry_after_ms: row.last_fetch_retry_after_ms,
+        last_fetch_request_id: row.last_fetch_request_id,
+    })
 }
 
 /// Fold one served named-Reader session request into Node-local demand
@@ -16969,6 +16917,25 @@ async fn client_append_inner(
 /// sinks share this path so declared outputs dedupe on the same writer
 /// identity rules as public appends.
 async fn route_append_to_owner(
+    state: &AppState,
+    feed_id: Uuid,
+    request: ClientAppendRequest,
+) -> Result<WriterAppendResponse, ApiError> {
+    let mut last_err = None;
+    for attempt in 0..8 {
+        match route_append_to_owner_once(state, feed_id, request.clone()).await {
+            Ok(resp) => return Ok(resp),
+            Err(err) if err.status == StatusCode::SERVICE_UNAVAILABLE && attempt < 7 => {
+                last_err = Some(err);
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| ApiError::unavailable("Active Range route is unavailable")))
+}
+
+async fn route_append_to_owner_once(
     state: &AppState,
     feed_id: Uuid,
     request: ClientAppendRequest,
