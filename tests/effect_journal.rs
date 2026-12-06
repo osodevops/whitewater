@@ -959,6 +959,7 @@ fn state_mutation(index: usize) -> whitewater::effect::EffectStateMutation {
             key: format!("row-{index}").into_bytes(),
             payload: b"payload".to_vec(),
             named: Vec::new(),
+            metadata: std::collections::BTreeMap::new(),
         },
     }
 }
@@ -1144,6 +1145,7 @@ async fn oversized_state_mutations_are_refused_before_durability() {
             key: b"row".to_vec(),
             payload: vec![b'x'; whitewater::effect::EFFECT_MAX_OUTPUT_FIELD],
             named: Vec::new(),
+            metadata: std::collections::BTreeMap::new(),
         },
     };
     let mutation = declare_with_state(Uuid::new_v4(), 1, 1, vec![oversized]);

@@ -320,6 +320,7 @@ impl IndexBuildDriver {
             &entries,
             &conflicted,
             &record.cursor,
+            &crate::index::RowEnvelope::new(record.metadata.clone(), 0),
         )?;
         Ok(())
     }

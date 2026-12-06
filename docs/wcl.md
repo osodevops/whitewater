@@ -1121,6 +1121,18 @@ history and refuse direct mutation. `DESCRIBE STATESTORE` reports
 definition so the name cannot be recreated, and `SHOW STATESTORES`
 excludes dropped definitions.
 
+Rows optionally carry record Metadata — the same writer-supplied
+key/value bytes Feed records accept. A `put_row` mutation may include
+`metadata_base64` (bounded to 64 entries, 256-byte keys, 64 KiB values)
+journaled with the mutation, so every replica applies identical content;
+a put replaces the row's metadata wholesale, and omitting it writes a
+row without metadata. Feed-sourced stores propagate the source record's
+Metadata onto their rows during replay. Every read surface —
+`/v1/state-stores/lookup`, `/get-by`, and `/iterate` — returns the row's
+`metadata_base64` alongside `updated_at_ns` (decimal-string Unix
+nanoseconds of the mutation that last wrote the row), giving rows the
+same envelope shape as Feed records.
+
 ## Inspect Active Range placement
 
 

@@ -617,7 +617,7 @@
       "request": {
         "store": "name",
         "mutation_id": "uuid (caller idempotency identity)",
-        "op": "put_row{key_base64,payload_base64,named:[{name,values:[{kind:null|bool|i64|text|bytes,value|value_base64}]}]} | delete_row{key_base64}"
+        "op": "put_row{key_base64,payload_base64,named:[{name,values:[{kind:null|bool|i64|text|bytes,value|value_base64}]}],metadata_base64?{name:base64}} | delete_row{key_base64}"
       },
       "response": {
         "store_id": "uuid",
@@ -630,7 +630,7 @@
         "conflict(409) mutation_id reused with different content",
         "unavailable(503) no quorum; retry identical mutation_id"
       ],
-      "notes": "manual StateStores only; RF3 journal quorum commits before ack; sequence is owner-allocated; named values must match the store's declared named_keys and are stamped unique/non-unique server-side — unique claims arbitrate first-committed-wins by journal order"
+      "notes": "manual StateStores only; RF3 journal quorum commits before ack; sequence is owner-allocated; named values must match the store's declared named_keys and are stamped unique/non-unique server-side — unique claims arbitrate first-committed-wins by journal order; metadata_base64 is optional record Metadata (bounded 64 entries, 256-byte keys, 64KiB values) journaled with the mutation — omitting it writes a row without metadata, and a put replaces the row's metadata wholesale"
     },
     {
       "op": "state_store.get_by",
@@ -647,7 +647,7 @@
       },
       "response": {
         "store_id": "uuid",
-        "rows": "[{key_base64, payload_base64, applied_cursor}]",
+        "rows": "[{key_base64, payload_base64, applied_cursor, metadata_base64{name:base64}, updated_at_ns decimal-string}]",
         "applied_seq": "u64",
         "committed_seq": "u64",
         "behind": "bool",
@@ -672,7 +672,7 @@
       },
       "response": {
         "store_id": "uuid",
-        "rows": "[{key_base64, payload_base64, applied_seq}] in primary-key order",
+        "rows": "[{key_base64, payload_base64, applied_seq, metadata_base64{name:base64}, updated_at_ns decimal-string}] in primary-key order",
         "next_key_base64": "continuation key|null",
         "pinned_seq": "u64 (serving replica's applied journal position the page was pinned to)",
         "served_by": "string (Node identity)"
@@ -764,6 +764,8 @@
         "found": "bool",
         "payload_base64": "bytes|null",
         "applied_cursor": "string|null (journal-sequence cursor the row last applied at)",
+        "metadata_base64": "{name:base64}|null (row metadata; empty object when the row carries none)",
+        "updated_at_ns": "decimal-string|null (Unix nanoseconds of the mutation that last wrote the row)",
         "applied_seq": "u64 (highest journal sequence applied by the serving replica)",
         "committed_seq": "u64 (highest committed sequence on the serving replica)",
         "behind": "bool (applied_seq < committed_seq: replica still applying)",

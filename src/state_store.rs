@@ -11,6 +11,7 @@
 //! never claimed to be rebuildable from unrelated Feed history — the journal
 //! is its source of truth.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -38,6 +39,12 @@ pub const MAX_TRANSFER_PAGE_ROWS: usize = 256;
 pub const MAX_TRANSFER_PAGE_BYTES: usize = 8 * 1024 * 1024;
 /// Application-visible row payload budget for manual StateStore mutations.
 pub const STATE_STORE_MAX_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+/// Optional row Metadata bounds: metadata is writer-supplied key/value bytes
+/// exactly as on Feed records, bounded so one journaled mutation stays inside
+/// the replicated row budget.
+pub const STATE_STORE_MAX_METADATA_ENTRIES: usize = 64;
+pub const STATE_STORE_MAX_METADATA_KEY_BYTES: usize = 256;
+pub const STATE_STORE_MAX_METADATA_VALUE_BYTES: usize = 64 * 1024;
 
 const HEAD_KEYSPACE: &str = "state_store_journal_head";
 const ENTRIES_KEYSPACE: &str = "state_store_journal_entries";
@@ -65,6 +72,13 @@ pub enum StateStoreMutationOp {
         payload: Vec<u8>,
         #[serde(default)]
         named: Vec<NamedKeyValue>,
+        /// Optional record Metadata stored alongside the row — the same
+        /// writer-supplied key/value bytes Feed records carry. Journaled with
+        /// the mutation so every replica applies identical content; the
+        /// default keeps mutations committed before this field existed
+        /// replaying identically.
+        #[serde(default)]
+        metadata: BTreeMap<String, Vec<u8>>,
     },
     /// Remove one row and all of its named-key postings; deleting a missing
     /// row is a recorded no-op.
@@ -334,6 +348,13 @@ pub struct StateStoreRow {
     pub payload: Vec<u8>,
     /// The journal-sequence cursor this row last applied at.
     pub applied_cursor: String,
+    /// Optional writer-supplied record Metadata the writing mutation
+    /// carried; empty when the row was written without metadata.
+    #[serde(default)]
+    pub metadata: BTreeMap<String, Vec<u8>>,
+    /// Unix epoch nanoseconds of the mutation that last wrote the row.
+    #[serde(default)]
+    pub updated_at_ns: i64,
 }
 
 /// One row resolved by a named-key read.
@@ -342,6 +363,10 @@ pub struct StateStoreNamedRow {
     pub key: Vec<u8>,
     pub payload: Vec<u8>,
     pub applied_cursor: String,
+    #[serde(default)]
+    pub metadata: BTreeMap<String, Vec<u8>>,
+    #[serde(default)]
+    pub updated_at_ns: i64,
 }
 
 /// A replica's row read plus the freshness evidence to interpret it:
@@ -409,6 +434,13 @@ pub struct StateStoreTransferRow {
     pub key: Vec<u8>,
     pub payload: Vec<u8>,
     pub applied_seq: u64,
+    /// Row Metadata and last-write time travel with the transfer so an
+    /// installing replica writes byte-identical row content. Empty metadata
+    /// serializes identically to rows written before this field existed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, Vec<u8>>,
+    #[serde(default)]
+    pub updated_at_ns: i64,
 }
 
 /// The bounded page a replica serves for transfer. Rows are strictly
@@ -534,8 +566,18 @@ fn validate_mutation_bounds(mutation: &StateStoreMutation) -> Result<(), StateSt
         return Err(StateStoreMutationError::TooLarge);
     }
     match &mutation.op {
-        StateStoreMutationOp::PutRow { payload, .. } => {
+        StateStoreMutationOp::PutRow {
+            payload, metadata, ..
+        } => {
             if payload.len() > STATE_STORE_MAX_PAYLOAD_BYTES {
+                return Err(StateStoreMutationError::TooLarge);
+            }
+            if metadata.len() > STATE_STORE_MAX_METADATA_ENTRIES
+                || metadata.iter().any(|(name, value)| {
+                    name.len() > STATE_STORE_MAX_METADATA_KEY_BYTES
+                        || value.len() > STATE_STORE_MAX_METADATA_VALUE_BYTES
+                })
+            {
                 return Err(StateStoreMutationError::TooLarge);
             }
         }
@@ -1292,7 +1334,12 @@ impl StateStoreApply for IndexStoreStateApply {
             application_key: mutation.op.key().to_vec(),
         };
         match &mutation.op {
-            StateStoreMutationOp::PutRow { payload, named, .. } => {
+            StateStoreMutationOp::PutRow {
+                payload,
+                named,
+                metadata,
+                ..
+            } => {
                 let entries: Vec<crate::index::IndexEntry> = named
                     .iter()
                     .map(|entry| crate::index::IndexEntry {
@@ -1307,6 +1354,7 @@ impl StateStoreApply for IndexStoreStateApply {
                     &entries,
                     &[],
                     &Self::cursor(mutation.sequence),
+                    &crate::index::RowEnvelope::new(metadata.clone(), mutation.issued_at_ns),
                 ) {
                     Ok(()) => {}
                     // Unique named-key claims arbitrate by journal order:
@@ -1346,7 +1394,11 @@ impl StateStoreApply for IndexStoreStateApply {
                     })
                     .collect();
                 self.store
-                    .accumulate_rows(&rows, &Self::cursor(mutation.sequence))
+                    .accumulate_rows(
+                        &rows,
+                        &Self::cursor(mutation.sequence),
+                        mutation.issued_at_ns,
+                    )
                     .map_err(|_| StateStoreMutationError::ApplyFailed)?;
             }
             StateStoreMutationOp::ClearAll => unreachable!("handled above"),
@@ -1368,6 +1420,8 @@ impl StateStoreApply for IndexStoreStateApply {
                 row.map(|row| StateStoreRow {
                     payload: row.payload,
                     applied_cursor: row.applied_cursor,
+                    metadata: row.metadata,
+                    updated_at_ns: row.updated_at_ns,
                 })
             })
             .map_err(|_| StateStoreMutationError::ApplyFailed)
@@ -1391,6 +1445,8 @@ impl StateStoreApply for IndexStoreStateApply {
                                 .applied_cursor
                                 .parse::<u64>()
                                 .map_err(|_| StateStoreMutationError::ApplyFailed)?,
+                            metadata: row.metadata,
+                            updated_at_ns: row.updated_at_ns,
                         })
                     })
                     .collect::<Result<_, StateStoreMutationError>>()
@@ -1413,6 +1469,7 @@ impl StateStoreApply for IndexStoreStateApply {
                 &[],
                 &[],
                 &Self::cursor(row.applied_seq),
+                &crate::index::RowEnvelope::new(row.metadata.clone(), row.updated_at_ns),
             )
             .map_err(|_| StateStoreMutationError::ApplyFailed)
     }
@@ -2247,6 +2304,8 @@ impl StateStoreMutationService {
                                 key: row.reference.application_key,
                                 payload: row.payload,
                                 applied_cursor: row.applied_cursor,
+                                metadata: row.metadata,
+                                updated_at_ns: row.updated_at_ns,
                             })
                             .collect();
                         (None, rows)
@@ -2279,6 +2338,8 @@ impl StateStoreMutationService {
                                 key: row.reference.application_key,
                                 payload: row.payload,
                                 applied_cursor: row.applied_cursor,
+                                metadata: row.metadata,
+                                updated_at_ns: row.updated_at_ns,
                             })
                             .collect();
                         (None, rows)
@@ -2866,6 +2927,7 @@ impl StateStoreReplayDriver {
                     key: record.key.clone(),
                     payload: record.payload.clone(),
                     named,
+                    metadata: record.metadata.clone(),
                 },
                 issued_at_ns: unix_ns(),
                 source: Some(ReplaySource {
@@ -2916,6 +2978,7 @@ mod tests {
             ownership_epoch: 1,
             sequence,
             op: StateStoreMutationOp::PutRow {
+                metadata: BTreeMap::new(),
                 key: key.as_bytes().to_vec(),
                 payload: b"payload".to_vec(),
                 named: Vec::new(),
@@ -2992,6 +3055,7 @@ mod tests {
         // Same identity + different content conflicts.
         let mut changed = vote.mutation.clone();
         changed.op = StateStoreMutationOp::PutRow {
+            metadata: BTreeMap::new(),
             key: b"other".to_vec(),
             payload: b"different".to_vec(),
             named: Vec::new(),
@@ -4070,6 +4134,7 @@ mod tests {
             let mut m = mutation(store_id, 0, key);
             m.ownership_epoch = epoch;
             m.op = StateStoreMutationOp::PutRow {
+                metadata: BTreeMap::new(),
                 key: key.as_bytes().to_vec(),
                 payload: format!("v-{key}").into_bytes(),
                 named: Vec::new(),
@@ -4262,6 +4327,7 @@ mod tests {
             let mut m = mutation(store_id, 0, key);
             m.ownership_epoch = epoch;
             m.op = StateStoreMutationOp::PutRow {
+                metadata: BTreeMap::new(),
                 key: key.as_bytes().to_vec(),
                 payload: format!("payload-{key}").into_bytes(),
                 named: Vec::new(),
@@ -4321,6 +4387,7 @@ mod tests {
 
         let mut first = mutation(store_id, 1, "user-1");
         first.op = StateStoreMutationOp::PutRow {
+            metadata: BTreeMap::new(),
             key: b"user-1".to_vec(),
             payload: b"profile".to_vec(),
             named: vec![
@@ -4350,6 +4417,7 @@ mod tests {
         // A second row with the same non-unique value joins the list.
         let mut second = mutation(store_id, 2, "user-2");
         second.op = StateStoreMutationOp::PutRow {
+            metadata: BTreeMap::new(),
             key: b"user-2".to_vec(),
             payload: b"profile-2".to_vec(),
             named: vec![NamedKeyValue {
@@ -4373,6 +4441,7 @@ mod tests {
         // earlier claim still points at user-1.
         let mut conflict = mutation(store_id, 3, "user-3");
         conflict.op = StateStoreMutationOp::PutRow {
+            metadata: BTreeMap::new(),
             key: b"user-3".to_vec(),
             payload: b"conflict".to_vec(),
             named: vec![NamedKeyValue {
@@ -4433,6 +4502,7 @@ mod tests {
         for (sequence, key) in ["a", "b", "c"].iter().enumerate() {
             let mut m = mutation(store_id, sequence as u64 + 1, key);
             m.op = StateStoreMutationOp::PutRow {
+                metadata: BTreeMap::new(),
                 key: key.as_bytes().to_vec(),
                 payload: b"v".to_vec(),
                 named: vec![NamedKeyValue {
@@ -4460,6 +4530,7 @@ mod tests {
         // A row written after the clear survives.
         let mut after = mutation(store_id, 5, "z");
         after.op = StateStoreMutationOp::PutRow {
+            metadata: BTreeMap::new(),
             key: b"z".to_vec(),
             payload: b"new".to_vec(),
             named: Vec::new(),
@@ -4511,6 +4582,7 @@ mod tests {
         let apply = IndexStoreStateApply::new(index);
         let mut m = mutation(definition.store_id, 1, "user-1");
         m.op = StateStoreMutationOp::PutRow {
+            metadata: BTreeMap::new(),
             key: b"user-1".to_vec(),
             payload: b"profile".to_vec(),
             named: vec![NamedKeyValue {
@@ -4595,6 +4667,7 @@ mod tests {
         for (sequence, key, pane) in [(1u64, "row-a", 2i64), (2, "row-b", 5), (3, "row-c", 9)] {
             let mut m = mutation(definition.store_id, sequence, key);
             m.op = StateStoreMutationOp::PutRow {
+                metadata: BTreeMap::new(),
                 key: key.as_bytes().to_vec(),
                 payload: format!("acc-{pane}").into_bytes(),
                 named: vec![NamedKeyValue {
@@ -4919,5 +4992,185 @@ mod tests {
         oversized.extend(std::iter::repeat_n(b' ', 5000));
         oversized.extend_from_slice(b"}");
         assert_eq!(refusal_code(&oversized), None);
+    }
+
+    #[test]
+    fn validate_mutation_bounds_refuses_oversized_metadata() {
+        let store_id = Uuid::new_v4();
+        let put_with = |metadata: BTreeMap<String, Vec<u8>>| {
+            let mut m = mutation(store_id, 1, "k");
+            m.op = StateStoreMutationOp::PutRow {
+                metadata,
+                key: b"k".to_vec(),
+                payload: b"p".to_vec(),
+                named: Vec::new(),
+            };
+            m
+        };
+        let mut too_many = BTreeMap::new();
+        for index in 0..65 {
+            too_many.insert(format!("key-{index}"), b"v".to_vec());
+        }
+        assert!(matches!(
+            validate_mutation_bounds(&put_with(too_many)),
+            Err(StateStoreMutationError::TooLarge)
+        ));
+        let mut long_key = BTreeMap::new();
+        long_key.insert("k".repeat(257), b"v".to_vec());
+        assert!(matches!(
+            validate_mutation_bounds(&put_with(long_key)),
+            Err(StateStoreMutationError::TooLarge)
+        ));
+        let mut long_value = BTreeMap::new();
+        long_value.insert("key".to_owned(), vec![b'v'; 64 * 1024 + 1]);
+        assert!(matches!(
+            validate_mutation_bounds(&put_with(long_value)),
+            Err(StateStoreMutationError::TooLarge)
+        ));
+        let mut fine = BTreeMap::new();
+        fine.insert("trace-id".to_owned(), b"abc".to_vec());
+        fine.insert("tenant".to_owned(), b"t-1".to_vec());
+        validate_mutation_bounds(&put_with(fine)).unwrap();
+    }
+
+    #[test]
+    fn put_row_applies_metadata_and_update_time_then_replace_drops_it() {
+        let directory = TempDir::new().unwrap();
+        let index: Arc<dyn IndexStore> = Arc::new(FjallIndexStore::open(directory.path()).unwrap());
+        let apply = IndexStoreStateApply::new(index);
+        let store_id = Uuid::new_v4();
+        let mut first = mutation(store_id, 1, "user-1");
+        first.issued_at_ns = 123_456;
+        first.op = StateStoreMutationOp::PutRow {
+            key: b"user-1".to_vec(),
+            payload: b"v1".to_vec(),
+            named: Vec::new(),
+            metadata: BTreeMap::from([("trace".to_owned(), b"abc".to_vec())]),
+        };
+        apply.apply(&first).unwrap();
+        let row = apply.get_row(store_id, b"user-1").unwrap().unwrap();
+        assert_eq!(row.metadata.get("trace"), Some(&b"abc".to_vec()));
+        assert_eq!(row.updated_at_ns, 123_456);
+
+        // A put replaces the row wholesale: writing without metadata clears it.
+        let mut second = mutation(store_id, 2, "user-1");
+        second.issued_at_ns = 223_456;
+        second.op = StateStoreMutationOp::PutRow {
+            key: b"user-1".to_vec(),
+            payload: b"v2".to_vec(),
+            named: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+        apply.apply(&second).unwrap();
+        let row = apply.get_row(store_id, b"user-1").unwrap().unwrap();
+        assert!(row.metadata.is_empty());
+        assert_eq!(row.updated_at_ns, 223_456);
+        assert_eq!(row.payload, b"v2".to_vec());
+    }
+    #[test]
+    fn accumulate_rows_preserves_metadata_and_stamps_update_time() {
+        let directory = TempDir::new().unwrap();
+        let index: Arc<dyn IndexStore> = Arc::new(FjallIndexStore::open(directory.path()).unwrap());
+        let apply = IndexStoreStateApply::new(index);
+        let store_id = Uuid::new_v4();
+        let mut seed = mutation(store_id, 1, "pane");
+        seed.issued_at_ns = 100;
+        seed.op = StateStoreMutationOp::PutRow {
+            key: b"pane".to_vec(),
+            payload: crate::index::encode_accumulator(1, 5),
+            named: Vec::new(),
+            metadata: BTreeMap::from([("origin".to_owned(), b"pipe-1".to_vec())]),
+        };
+        apply.apply(&seed).unwrap();
+        let mut acc = mutation(store_id, 2, "pane");
+        acc.issued_at_ns = 200;
+        acc.op = StateStoreMutationOp::AccumulateRows {
+            entries: vec![AccumulateRowEntry {
+                key: b"pane".to_vec(),
+                count_delta: 2,
+                sum_delta: 5,
+                named: Vec::new(),
+            }],
+        };
+        apply.apply(&acc).unwrap();
+        let row = apply.get_row(store_id, b"pane").unwrap().unwrap();
+        assert_eq!(
+            crate::index::decode_accumulator(&row.payload),
+            Some((3, 10))
+        );
+        assert_eq!(row.metadata.get("origin"), Some(&b"pipe-1".to_vec()));
+        assert_eq!(row.updated_at_ns, 200);
+    }
+
+    #[test]
+    fn legacy_put_row_json_without_metadata_deserializes_with_empty_metadata() {
+        // Mutations journaled before the metadata field carry no metadata
+        // key; serde defaults replay them with empty metadata so mixed
+        // journal history converges byte-identically.
+        let legacy = r#"{"kind":"put_row","key":[107],"payload":[112],"named":[]}"#;
+        let op: StateStoreMutationOp = serde_json::from_str(legacy).unwrap();
+        let StateStoreMutationOp::PutRow {
+            key,
+            payload,
+            metadata,
+            ..
+        } = op
+        else {
+            panic!("put_row variant")
+        };
+        assert_eq!(key, b"k".to_vec());
+        assert_eq!(payload, b"p".to_vec());
+        assert!(metadata.is_empty());
+    }
+
+    #[test]
+    fn transfer_row_roundtrip_preserves_metadata_and_update_time() {
+        let row = StateStoreTransferRow {
+            key: b"k".to_vec(),
+            payload: b"p".to_vec(),
+            applied_seq: 7,
+            metadata: BTreeMap::from([("trace".to_owned(), b"abc".to_vec())]),
+            updated_at_ns: 42,
+        };
+        let bytes = serde_json::to_vec(&row).unwrap();
+        let decoded: StateStoreTransferRow = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded.metadata.get("trace"), Some(&b"abc".to_vec()));
+        assert_eq!(decoded.updated_at_ns, 42);
+        // A row without metadata serializes without the key, staying
+        // byte-compatible with rows written before the field existed.
+        let plain = StateStoreTransferRow {
+            key: b"k".to_vec(),
+            payload: b"p".to_vec(),
+            applied_seq: 7,
+            metadata: BTreeMap::new(),
+            updated_at_ns: 42,
+        };
+        let encoded = serde_json::to_vec(&plain).unwrap();
+        assert!(!std::str::from_utf8(&encoded).unwrap().contains("metadata"));
+        let decoded: StateStoreTransferRow = serde_json::from_slice(&encoded).unwrap();
+        assert!(decoded.metadata.is_empty());
+    }
+
+    #[tokio::test]
+    async fn replay_propagates_source_record_metadata_into_mutation() {
+        let fixture = replay_fixture().await;
+        let store = fixture.store.clone();
+        let mut record = replay_record(1, "user-1");
+        record.metadata.insert("trace".to_owned(), b"abc".to_vec());
+        let driver = fixture.driver(Arc::new(StubFeedSource {
+            feed_id: fixture.feed_id,
+            exists: true,
+            records: vec![record],
+        }));
+        let outcome = driver.pass(&store, None, 8).await.unwrap();
+        assert_eq!(outcome.applied, 1);
+        let entries = fixture.journals[0]
+            .entries_after(store.store_id, 0, 8, 1 << 20)
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        let StateStoreMutationOp::PutRow { metadata, .. } = &entries[0].mutation.op else {
+            panic!("replay writes put_row mutations")
+        };
+        assert_eq!(metadata.get("trace"), Some(&b"abc".to_vec()));
     }
 }

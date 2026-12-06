@@ -7225,6 +7225,11 @@ struct StateStoreLookupApiResponse {
     found: bool,
     payload_base64: Option<String>,
     applied_cursor: Option<String>,
+    /// The row's optional record Metadata (base64 values) and the
+    /// Unix-nanoseconds time of the mutation that last wrote it — present
+    /// when `found`; an empty map means the row carries no metadata.
+    metadata_base64: Option<BTreeMap<String, String>>,
+    updated_at_ns: Option<String>,
     /// Freshness evidence from the serving replica: `applied_seq` behind
     /// `committed_seq` means the replica is still applying the journal.
     applied_seq: u64,
@@ -7982,7 +7987,22 @@ async fn state_store_lookup(
             .row
             .as_ref()
             .map(|row| STANDARD.encode(&row.payload)),
-        applied_cursor: outcome.result.row.map(|row| row.applied_cursor),
+        applied_cursor: outcome
+            .result
+            .row
+            .as_ref()
+            .map(|row| row.applied_cursor.clone()),
+        metadata_base64: outcome.result.row.as_ref().map(|row| {
+            row.metadata
+                .iter()
+                .map(|(name, value)| (name.clone(), STANDARD.encode(value)))
+                .collect()
+        }),
+        updated_at_ns: outcome
+            .result
+            .row
+            .as_ref()
+            .map(|row| row.updated_at_ns.to_string()),
         applied_seq: outcome.result.applied_seq,
         committed_seq: outcome.result.committed_seq,
         behind: outcome.result.applied_seq < outcome.result.committed_seq,
@@ -8127,6 +8147,9 @@ struct StateStoreGetByRow {
     key_base64: String,
     payload_base64: String,
     applied_cursor: String,
+    metadata_base64: BTreeMap<String, String>,
+    /// Decimal string — nanosecond timestamps exceed f53 precision.
+    updated_at_ns: String,
 }
 
 async fn state_store_get_by(
@@ -8228,6 +8251,12 @@ async fn state_store_get_by(
                 key_base64: STANDARD.encode(&row.key),
                 payload_base64: STANDARD.encode(&row.payload),
                 applied_cursor: row.applied_cursor,
+                metadata_base64: row
+                    .metadata
+                    .into_iter()
+                    .map(|(name, value)| (name, STANDARD.encode(value)))
+                    .collect(),
+                updated_at_ns: row.updated_at_ns.to_string(),
             })
             .collect(),
         applied_seq: outcome.result.applied_seq,
@@ -8266,6 +8295,9 @@ struct StateStoreIterateRow {
     key_base64: String,
     payload_base64: String,
     applied_seq: u64,
+    metadata_base64: BTreeMap<String, String>,
+    /// Decimal string — nanosecond timestamps exceed f53 precision.
+    updated_at_ns: String,
 }
 
 async fn state_store_iterate(
@@ -8347,6 +8379,12 @@ async fn state_store_iterate(
                             key_base64: STANDARD.encode(&row.key),
                             payload_base64: STANDARD.encode(&row.payload),
                             applied_seq: row.applied_seq,
+                            metadata_base64: row
+                                .metadata
+                                .into_iter()
+                                .map(|(name, value)| (name, STANDARD.encode(value)))
+                                .collect(),
+                            updated_at_ns: row.updated_at_ns.to_string(),
                         })
                         .collect(),
                     next_key_base64: reply.result.next_key.map(|key| STANDARD.encode(&key)),
@@ -9260,6 +9298,10 @@ enum StateStoreMutateOpRequest {
         payload_base64: String,
         #[serde(default)]
         named: Vec<StateStoreNamedValueRequest>,
+        /// Optional record Metadata — the same `metadata_base64` shape Feed
+        /// appends carry; omitting it writes a row without metadata.
+        #[serde(default)]
+        metadata_base64: BTreeMap<String, String>,
     },
     DeleteRow {
         key_base64: String,
@@ -9305,6 +9347,7 @@ async fn state_store_mutate(
             key_base64,
             payload_base64,
             named,
+            metadata_base64,
         } => {
             if named.len() > crate::control::MAX_STATE_STORE_NAMED_KEYS {
                 return Err(ApiError::bad_request(
@@ -9337,6 +9380,12 @@ async fn state_store_mutate(
                 key: decode_base64("key_base64", &key_base64)?,
                 payload: decode_base64("payload_base64", &payload_base64)?,
                 named: named_out,
+                metadata: metadata_base64
+                    .into_iter()
+                    .map(|(name, value)| {
+                        decode_base64("metadata_base64", &value).map(|decoded| (name, decoded))
+                    })
+                    .collect::<Result<_, _>>()?,
             }
         }
         StateStoreMutateOpRequest::DeleteRow { key_base64 } => {
@@ -22983,6 +23032,7 @@ mod tests {
             ownership_epoch: assignment.ownership_epoch,
             sequence: 2,
             op: crate::state_store::StateStoreMutationOp::PutRow {
+                metadata: BTreeMap::new(),
                 key: b"user-9".to_vec(),
                 payload: b"v2".to_vec(),
                 named: Vec::new(),
@@ -31392,6 +31442,7 @@ mod tests {
             store_id: Uuid::nil(),
             mutation_id: Uuid::nil(),
             op: crate::state_store::StateStoreMutationOp::PutRow {
+                metadata: BTreeMap::new(),
                 key: b"not-a-pane-row".to_vec(),
                 payload: Vec::new(),
                 named: Vec::new(),

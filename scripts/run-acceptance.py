@@ -81,6 +81,7 @@ VERIFY_READS = (
     "test-m4-split-merge-cycle.py",
     "test-m4-large-history.py",
     "test-m4-throughput-transparency.py",
+    "test-state-store-metadata.py",
     "test-sdk-rust.py",
     # Recreates the shared fixture with compose.verify.tier.yml layered on
     # and restores the base definition — the same bounce-then-restore

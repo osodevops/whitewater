@@ -363,6 +363,26 @@ fn bounded(key: Vec<u8>) -> Result<Vec<u8>, IndexKeyError> {
     Ok(key)
 }
 
+/// The optional write-time content envelope one projected row carries:
+/// writer-supplied record Metadata (empty for plain Index projections) and
+/// the Unix-nanoseconds time of the mutation that wrote the row. Grouped as
+/// one value object so row writes pass a single coherent envelope rather
+/// than a scattering of optional fields.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RowEnvelope {
+    pub metadata: BTreeMap<String, Vec<u8>>,
+    pub updated_at_ns: i64,
+}
+
+impl RowEnvelope {
+    pub fn new(metadata: BTreeMap<String, Vec<u8>>, updated_at_ns: i64) -> Self {
+        Self {
+            metadata,
+            updated_at_ns,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexRow {
     pub reference: PrimaryRef,
@@ -375,6 +395,16 @@ pub struct IndexRow {
     #[serde(default)]
     pub conflicted: Vec<IndexId>,
     pub applied_cursor: String,
+    /// Optional record Metadata carried by StateStore rows; empty for plain
+    /// Index projections. The default keeps rows committed before this field
+    /// existed readable, and empty metadata serializes identically to them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, Vec<u8>>,
+    /// Unix epoch nanoseconds of the mutation that last wrote the row; zero
+    /// for rows written before this field existed or by plain Index
+    /// projections, which carry no per-row mutation time.
+    #[serde(default)]
+    pub updated_at_ns: i64,
 }
 
 #[derive(Debug, Error)]
@@ -485,6 +515,7 @@ pub trait IndexStore: Send + Sync {
         entries: &[IndexEntry],
         conflicted: &[IndexId],
         cursor: &str,
+        envelope: &RowEnvelope,
     ) -> Result<(), IndexStoreError>;
 
     /// The primary Key holding `id`'s unique claim on `values`, if any.
@@ -508,6 +539,7 @@ pub trait IndexStore: Send + Sync {
         &self,
         rows: &[AccumulateRowWrite],
         cursor: &str,
+        updated_at_ns: i64,
     ) -> Result<(), IndexStoreError>;
 
     /// Remove the row and all of its postings under `cursor`; `false` when no
@@ -630,6 +662,7 @@ impl IndexStore for FjallIndexStore {
         entries: &[IndexEntry],
         conflicted: &[IndexId],
         cursor: &str,
+        envelope: &RowEnvelope,
     ) -> Result<(), IndexStoreError> {
         if cursor.is_empty() || cursor.len() > 512 {
             return Err(IndexStoreError::InvalidCursor);
@@ -645,6 +678,8 @@ impl IndexStore for FjallIndexStore {
             entries: entries.to_vec(),
             conflicted: conflicted.to_vec(),
             applied_cursor: cursor.to_owned(),
+            metadata: envelope.metadata.clone(),
+            updated_at_ns: envelope.updated_at_ns,
         };
         let mut tx = self
             .db
@@ -735,6 +770,7 @@ impl IndexStore for FjallIndexStore {
         &self,
         rows: &[AccumulateRowWrite],
         cursor: &str,
+        updated_at_ns: i64,
     ) -> Result<(), IndexStoreError> {
         if cursor.is_empty() || cursor.len() > 512 {
             return Err(IndexStoreError::InvalidCursor);
@@ -801,6 +837,11 @@ impl IndexStore for FjallIndexStore {
                     .map(|row| row.conflicted.clone())
                     .unwrap_or_default(),
                 applied_cursor: cursor.to_owned(),
+                metadata: previous
+                    .as_ref()
+                    .map(|row| row.metadata.clone())
+                    .unwrap_or_default(),
+                updated_at_ns,
             };
             let encoded = serde_json::to_vec(&index_row)?;
             if encoded.len() > 4 * 1024 * 1024 {
@@ -1386,6 +1427,7 @@ mod tests {
                     std::slice::from_ref(&claim),
                     &[],
                     "cursor-1",
+                    &RowEnvelope::default(),
                 )
                 .unwrap();
             assert_eq!(
@@ -1398,7 +1440,14 @@ mod tests {
             // The loser's caller already arbitrated: entry suppressed,
             // the conflicted mark lands instead of a claim attempt.
             store
-                .upsert(&loser, b"two", &[], &[id], "cursor-2")
+                .upsert(
+                    &loser,
+                    b"two",
+                    &[],
+                    &[id],
+                    "cursor-2",
+                    &RowEnvelope::default(),
+                )
                 .unwrap();
             let row = store.get(&loser).unwrap().unwrap();
             assert_eq!(row.conflicted, vec![id]);
@@ -1409,7 +1458,8 @@ mod tests {
                     b"two",
                     std::slice::from_ref(&claim),
                     &[],
-                    "cursor-3"
+                    "cursor-3",
+                    &RowEnvelope::default()
                 ),
                 Err(IndexStoreError::Key(IndexKeyError::UniqueConflict))
             ));
@@ -1421,6 +1471,7 @@ mod tests {
                     std::slice::from_ref(&claim),
                     &[],
                     "cursor-4",
+                    &RowEnvelope::default(),
                 )
                 .unwrap();
         }
@@ -1436,7 +1487,14 @@ mod tests {
         assert_eq!(store.get(&loser).unwrap().unwrap().conflicted, vec![id]);
         // Re-projecting the entry on a later cursor clears the mark.
         assert!(matches!(
-            store.upsert(&loser, b"two-v2", &[claim], &[id], "cursor-5"),
+            store.upsert(
+                &loser,
+                b"two-v2",
+                &[claim],
+                &[id],
+                "cursor-5",
+                &RowEnvelope::default()
+            ),
             Err(IndexStoreError::Key(IndexKeyError::UniqueConflict))
         ));
         // (still conflicting — winner holds it — so suppression remains)
@@ -1469,6 +1527,7 @@ mod tests {
                     &[entry(IndexValue::Text(location.to_owned()), false)],
                     &[],
                     "cursor-1",
+                    &RowEnvelope::default(),
                 )
                 .unwrap();
         }
@@ -1484,6 +1543,7 @@ mod tests {
                 &[city.clone(), age.clone()],
                 &[],
                 "cursor-2",
+                &RowEnvelope::default(),
             )
             .unwrap();
         assert_eq!(store.keyspace_count(), 3);
@@ -1528,6 +1588,7 @@ mod tests {
                     std::slice::from_ref(&unique),
                     &[],
                     "cursor-a",
+                    &RowEnvelope::default(),
                 )
             });
             let second = threads.spawn(|| {
@@ -1537,6 +1598,7 @@ mod tests {
                     std::slice::from_ref(&unique),
                     &[],
                     "cursor-b",
+                    &RowEnvelope::default(),
                 )
             });
             (first.join().unwrap(), second.join().unwrap())
@@ -1564,6 +1626,7 @@ mod tests {
                 std::slice::from_ref(&london),
                 &[],
                 "cursor-1",
+                &RowEnvelope::default(),
             )
             .unwrap();
         assert!(matches!(
@@ -1573,6 +1636,7 @@ mod tests {
                 std::slice::from_ref(&london),
                 &[],
                 "cursor-1",
+                &RowEnvelope::default()
             ),
             Err(IndexStoreError::CursorConflict)
         ));
@@ -1582,7 +1646,8 @@ mod tests {
                 b"conflict",
                 std::slice::from_ref(&london),
                 &[],
-                "cursor-2"
+                "cursor-2",
+                &RowEnvelope::default()
             )
             .is_err());
         assert!(store.get(&reference(b"bob")).unwrap().is_none());
@@ -1597,6 +1662,7 @@ mod tests {
                 std::slice::from_ref(&paris),
                 &[],
                 "cursor-3",
+                &RowEnvelope::default(),
             )
             .unwrap();
         assert!(store
@@ -1627,6 +1693,7 @@ mod tests {
                 std::slice::from_ref(&claimed),
                 &[],
                 "cursor-1",
+                &RowEnvelope::default(),
             )
             .unwrap();
         let city = IndexEntry {
@@ -1643,7 +1710,8 @@ mod tests {
                 b"data",
                 &[city.clone(), claimed.clone()],
                 &[],
-                "cursor-2"
+                "cursor-2",
+                &RowEnvelope::default()
             ),
             Err(IndexStoreError::Key(IndexKeyError::UniqueConflict))
         ));
@@ -1670,7 +1738,8 @@ mod tests {
                 &[0u8; 4 * 1024 * 1024 + 1],
                 std::slice::from_ref(&row),
                 &[],
-                "c1"
+                "c1",
+                &RowEnvelope::default()
             ),
             Err(IndexStoreError::RowTooLarge)
         ));
@@ -1680,7 +1749,8 @@ mod tests {
                 b"payload",
                 &vec![row.clone(); 65],
                 &[],
-                "c1"
+                "c1",
+                &RowEnvelope::default()
             ),
             Err(IndexStoreError::RowTooLarge)
         ));
@@ -1691,7 +1761,8 @@ mod tests {
                     b"p",
                     std::slice::from_ref(&row),
                     &[],
-                    cursor
+                    cursor,
+                    &RowEnvelope::default()
                 ),
                 Err(IndexStoreError::InvalidCursor)
             ));
@@ -1720,6 +1791,7 @@ mod tests {
                 std::slice::from_ref(&row),
                 &[],
                 "cursor-9",
+                &RowEnvelope::default(),
             )
             .unwrap();
         // Replaying the same mutation is a harmless retry; reusing the Cursor
@@ -1731,10 +1803,18 @@ mod tests {
                 std::slice::from_ref(&row),
                 &[],
                 "cursor-9",
+                &RowEnvelope::default(),
             )
             .unwrap();
         assert!(matches!(
-            store.upsert(&reference(b"k"), b"other", &[row], &[], "cursor-9"),
+            store.upsert(
+                &reference(b"k"),
+                b"other",
+                &[row],
+                &[],
+                "cursor-9",
+                &RowEnvelope::default()
+            ),
             Err(IndexStoreError::CursorConflict)
         ));
     }
@@ -1751,6 +1831,7 @@ mod tests {
                 std::slice::from_ref(&row),
                 &[],
                 "cursor-1",
+                &RowEnvelope::default(),
             )
             .unwrap();
         assert_eq!(
@@ -1796,6 +1877,7 @@ mod tests {
                     )],
                     &[],
                     "cursor-1",
+                    &RowEnvelope::default(),
                 )
                 .unwrap();
         }
@@ -1842,6 +1924,7 @@ mod tests {
                     )],
                     &[],
                     "cursor-1",
+                    &RowEnvelope::default(),
                 )
                 .unwrap();
         }
@@ -1946,6 +2029,7 @@ mod tests {
             .accumulate_rows(
                 &[accumulate_row(b"a", 1, 10), accumulate_row(b"b", 2, -4)],
                 "c1",
+                0,
             )
             .unwrap();
         let a = store.get(&reference(b"a")).unwrap().unwrap();
@@ -1960,6 +2044,7 @@ mod tests {
             .accumulate_rows(
                 &[accumulate_row(b"a", 1, 10), accumulate_row(b"b", 2, -4)],
                 "c1",
+                0,
             )
             .unwrap();
         let a = store.get(&reference(b"a")).unwrap().unwrap();
@@ -1967,7 +2052,7 @@ mod tests {
 
         // A later cursor merges again while a skipped row keeps its postings.
         store
-            .accumulate_rows(&[accumulate_row(b"a", 1, 5)], "c2")
+            .accumulate_rows(&[accumulate_row(b"a", 1, 5)], "c2", 0)
             .unwrap();
         let a = store.get(&reference(b"a")).unwrap().unwrap();
         assert_eq!(decode_accumulator(&a.payload), Some((2, 15)));
@@ -1986,7 +2071,7 @@ mod tests {
             values: vec![IndexValue::Text("taken".to_owned())],
             unique: true,
         }];
-        store.accumulate_rows(&[holder], "c1").unwrap();
+        store.accumulate_rows(&[holder], "c1", 0).unwrap();
 
         let mut loser = accumulate_row(b"loser", 3, 30);
         loser.entries = vec![IndexEntry {
@@ -2000,7 +2085,7 @@ mod tests {
             values: vec![IndexValue::Text("free".to_owned())],
             unique: true,
         }];
-        store.accumulate_rows(&[loser, winner], "c2").unwrap();
+        store.accumulate_rows(&[loser, winner], "c2", 0).unwrap();
 
         // The accumulator merges even when the unique claim is refused; only
         // the postings are dropped, deterministically on every replica.
@@ -2026,15 +2111,15 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = FjallIndexStore::open(directory.path()).unwrap();
         assert!(matches!(
-            store.accumulate_rows(&[], "c1"),
+            store.accumulate_rows(&[], "c1", 0),
             Err(IndexStoreError::RowTooLarge)
         ));
         assert!(matches!(
-            store.accumulate_rows(&vec![accumulate_row(b"a", 1, 1); 65], "c1"),
+            store.accumulate_rows(&vec![accumulate_row(b"a", 1, 1); 65], "c1", 0),
             Err(IndexStoreError::RowTooLarge)
         ));
         assert!(matches!(
-            store.accumulate_rows(&[accumulate_row(b"a", 1, 1)], ""),
+            store.accumulate_rows(&[accumulate_row(b"a", 1, 1)], "", 0),
             Err(IndexStoreError::InvalidCursor)
         ));
     }
