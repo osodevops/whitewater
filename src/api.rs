@@ -7225,11 +7225,13 @@ struct StateStoreLookupApiResponse {
     found: bool,
     payload_base64: Option<String>,
     applied_cursor: Option<String>,
-    /// The row's optional record Metadata (base64 values) and the
-    /// Unix-nanoseconds time of the mutation that last wrote it — present
-    /// when `found`; an empty map means the row carries no metadata.
+    /// The row's optional record Metadata (base64 values), its creation and
+    /// last-write Unix-nanosecond timestamps, and its monotonic write count
+    /// — present when `found`; an empty map means the row carries no metadata.
     metadata_base64: Option<BTreeMap<String, String>>,
+    created_at_ns: Option<String>,
     updated_at_ns: Option<String>,
+    update_count: Option<u64>,
     /// Freshness evidence from the serving replica: `applied_seq` behind
     /// `committed_seq` means the replica is still applying the journal.
     applied_seq: u64,
@@ -7998,11 +8000,17 @@ async fn state_store_lookup(
                 .map(|(name, value)| (name.clone(), STANDARD.encode(value)))
                 .collect()
         }),
+        created_at_ns: outcome
+            .result
+            .row
+            .as_ref()
+            .map(|row| row.created_at_ns.to_string()),
         updated_at_ns: outcome
             .result
             .row
             .as_ref()
             .map(|row| row.updated_at_ns.to_string()),
+        update_count: outcome.result.row.as_ref().map(|row| row.update_count),
         applied_seq: outcome.result.applied_seq,
         committed_seq: outcome.result.committed_seq,
         behind: outcome.result.applied_seq < outcome.result.committed_seq,
@@ -8148,8 +8156,10 @@ struct StateStoreGetByRow {
     payload_base64: String,
     applied_cursor: String,
     metadata_base64: BTreeMap<String, String>,
-    /// Decimal string — nanosecond timestamps exceed f53 precision.
+    /// Decimal strings — nanosecond timestamps exceed f53 precision.
+    created_at_ns: String,
     updated_at_ns: String,
+    update_count: u64,
 }
 
 async fn state_store_get_by(
@@ -8256,7 +8266,9 @@ async fn state_store_get_by(
                     .into_iter()
                     .map(|(name, value)| (name, STANDARD.encode(value)))
                     .collect(),
+                created_at_ns: row.created_at_ns.to_string(),
                 updated_at_ns: row.updated_at_ns.to_string(),
+                update_count: row.update_count,
             })
             .collect(),
         applied_seq: outcome.result.applied_seq,
@@ -8296,8 +8308,10 @@ struct StateStoreIterateRow {
     payload_base64: String,
     applied_seq: u64,
     metadata_base64: BTreeMap<String, String>,
-    /// Decimal string — nanosecond timestamps exceed f53 precision.
+    /// Decimal strings — nanosecond timestamps exceed f53 precision.
+    created_at_ns: String,
     updated_at_ns: String,
+    update_count: u64,
 }
 
 async fn state_store_iterate(
@@ -8384,7 +8398,9 @@ async fn state_store_iterate(
                                 .into_iter()
                                 .map(|(name, value)| (name, STANDARD.encode(value)))
                                 .collect(),
+                            created_at_ns: row.created_at_ns.to_string(),
                             updated_at_ns: row.updated_at_ns.to_string(),
+                            update_count: row.update_count,
                         })
                         .collect(),
                     next_key_base64: reply.result.next_key.map(|key| STANDARD.encode(&key)),

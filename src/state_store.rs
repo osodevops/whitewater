@@ -343,6 +343,10 @@ pub struct StateStoreReadRequest {
 }
 
 /// One applied StateStore row returned by a replica read.
+fn default_row_update_count() -> u64 {
+    1
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateStoreRow {
     pub payload: Vec<u8>,
@@ -352,9 +356,15 @@ pub struct StateStoreRow {
     /// carried; empty when the row was written without metadata.
     #[serde(default)]
     pub metadata: BTreeMap<String, Vec<u8>>,
+    /// Unix epoch nanoseconds when the row was first created.
+    #[serde(default)]
+    pub created_at_ns: i64,
     /// Unix epoch nanoseconds of the mutation that last wrote the row.
     #[serde(default)]
     pub updated_at_ns: i64,
+    /// Monotonic per-row write counter (1 on create, incremented on update).
+    #[serde(default = "default_row_update_count")]
+    pub update_count: u64,
 }
 
 /// One row resolved by a named-key read.
@@ -366,7 +376,11 @@ pub struct StateStoreNamedRow {
     #[serde(default)]
     pub metadata: BTreeMap<String, Vec<u8>>,
     #[serde(default)]
+    pub created_at_ns: i64,
+    #[serde(default)]
     pub updated_at_ns: i64,
+    #[serde(default = "default_row_update_count")]
+    pub update_count: u64,
 }
 
 /// A replica's row read plus the freshness evidence to interpret it:
@@ -434,13 +448,18 @@ pub struct StateStoreTransferRow {
     pub key: Vec<u8>,
     pub payload: Vec<u8>,
     pub applied_seq: u64,
-    /// Row Metadata and last-write time travel with the transfer so an
-    /// installing replica writes byte-identical row content. Empty metadata
-    /// serializes identically to rows written before this field existed.
+    /// Row Metadata, creation/last-write times, and update count travel with
+    /// the transfer so an installing replica writes byte-identical row
+    /// content. Empty metadata serializes identically to rows written before
+    /// this field existed.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, Vec<u8>>,
     #[serde(default)]
+    pub created_at_ns: i64,
+    #[serde(default)]
     pub updated_at_ns: i64,
+    #[serde(default = "default_row_update_count")]
+    pub update_count: u64,
 }
 
 /// The bounded page a replica serves for transfer. Rows are strictly
@@ -1421,7 +1440,9 @@ impl StateStoreApply for IndexStoreStateApply {
                     payload: row.payload,
                     applied_cursor: row.applied_cursor,
                     metadata: row.metadata,
+                    created_at_ns: row.created_at_ns,
                     updated_at_ns: row.updated_at_ns,
+                    update_count: row.update_count,
                 })
             })
             .map_err(|_| StateStoreMutationError::ApplyFailed)
@@ -1446,7 +1467,9 @@ impl StateStoreApply for IndexStoreStateApply {
                                 .parse::<u64>()
                                 .map_err(|_| StateStoreMutationError::ApplyFailed)?,
                             metadata: row.metadata,
+                            created_at_ns: row.created_at_ns,
                             updated_at_ns: row.updated_at_ns,
+                            update_count: row.update_count,
                         })
                     })
                     .collect::<Result<_, StateStoreMutationError>>()
@@ -1469,7 +1492,12 @@ impl StateStoreApply for IndexStoreStateApply {
                 &[],
                 &[],
                 &Self::cursor(row.applied_seq),
-                &crate::index::RowEnvelope::new(row.metadata.clone(), row.updated_at_ns),
+                &crate::index::RowEnvelope::transfer(
+                    row.metadata.clone(),
+                    row.created_at_ns,
+                    row.updated_at_ns,
+                    row.update_count,
+                ),
             )
             .map_err(|_| StateStoreMutationError::ApplyFailed)
     }
@@ -2305,7 +2333,9 @@ impl StateStoreMutationService {
                                 payload: row.payload,
                                 applied_cursor: row.applied_cursor,
                                 metadata: row.metadata,
+                                created_at_ns: row.created_at_ns,
                                 updated_at_ns: row.updated_at_ns,
+                                update_count: row.update_count,
                             })
                             .collect();
                         (None, rows)
@@ -2339,7 +2369,9 @@ impl StateStoreMutationService {
                                 payload: row.payload,
                                 applied_cursor: row.applied_cursor,
                                 metadata: row.metadata,
+                                created_at_ns: row.created_at_ns,
                                 updated_at_ns: row.updated_at_ns,
+                                update_count: row.update_count,
                             })
                             .collect();
                         (None, rows)
@@ -5050,9 +5082,12 @@ mod tests {
         apply.apply(&first).unwrap();
         let row = apply.get_row(store_id, b"user-1").unwrap().unwrap();
         assert_eq!(row.metadata.get("trace"), Some(&b"abc".to_vec()));
+        assert_eq!(row.created_at_ns, 123_456);
         assert_eq!(row.updated_at_ns, 123_456);
+        assert_eq!(row.update_count, 1);
 
-        // A put replaces the row wholesale: writing without metadata clears it.
+        // A put replaces the row wholesale: writing without metadata clears it,
+        // while preserving created_at_ns and incrementing update_count.
         let mut second = mutation(store_id, 2, "user-1");
         second.issued_at_ns = 223_456;
         second.op = StateStoreMutationOp::PutRow {
@@ -5064,7 +5099,9 @@ mod tests {
         apply.apply(&second).unwrap();
         let row = apply.get_row(store_id, b"user-1").unwrap().unwrap();
         assert!(row.metadata.is_empty());
+        assert_eq!(row.created_at_ns, 123_456);
         assert_eq!(row.updated_at_ns, 223_456);
+        assert_eq!(row.update_count, 2);
         assert_eq!(row.payload, b"v2".to_vec());
     }
     #[test]
@@ -5099,7 +5136,9 @@ mod tests {
             Some((3, 10))
         );
         assert_eq!(row.metadata.get("origin"), Some(&b"pipe-1".to_vec()));
+        assert_eq!(row.created_at_ns, 100);
         assert_eq!(row.updated_at_ns, 200);
+        assert_eq!(row.update_count, 2);
     }
 
     #[test]
@@ -5130,12 +5169,16 @@ mod tests {
             payload: b"p".to_vec(),
             applied_seq: 7,
             metadata: BTreeMap::from([("trace".to_owned(), b"abc".to_vec())]),
+            created_at_ns: 21,
             updated_at_ns: 42,
+            update_count: 3,
         };
         let bytes = serde_json::to_vec(&row).unwrap();
         let decoded: StateStoreTransferRow = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(decoded.metadata.get("trace"), Some(&b"abc".to_vec()));
+        assert_eq!(decoded.created_at_ns, 21);
         assert_eq!(decoded.updated_at_ns, 42);
+        assert_eq!(decoded.update_count, 3);
         // A row without metadata serializes without the key, staying
         // byte-compatible with rows written before the field existed.
         let plain = StateStoreTransferRow {
@@ -5143,7 +5186,9 @@ mod tests {
             payload: b"p".to_vec(),
             applied_seq: 7,
             metadata: BTreeMap::new(),
+            created_at_ns: 21,
             updated_at_ns: 42,
+            update_count: 3,
         };
         let encoded = serde_json::to_vec(&plain).unwrap();
         assert!(!std::str::from_utf8(&encoded).unwrap().contains("metadata"));

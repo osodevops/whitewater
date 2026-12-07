@@ -368,17 +368,39 @@ fn bounded(key: Vec<u8>) -> Result<Vec<u8>, IndexKeyError> {
 /// the Unix-nanoseconds time of the mutation that wrote the row. Grouped as
 /// one value object so row writes pass a single coherent envelope rather
 /// than a scattering of optional fields.
+fn default_row_update_count() -> u64 {
+    1
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RowEnvelope {
     pub metadata: BTreeMap<String, Vec<u8>>,
+    pub created_at_ns: Option<i64>,
     pub updated_at_ns: i64,
+    pub update_count: Option<u64>,
 }
 
 impl RowEnvelope {
     pub fn new(metadata: BTreeMap<String, Vec<u8>>, updated_at_ns: i64) -> Self {
         Self {
             metadata,
+            created_at_ns: None,
             updated_at_ns,
+            update_count: None,
+        }
+    }
+
+    pub fn transfer(
+        metadata: BTreeMap<String, Vec<u8>>,
+        created_at_ns: i64,
+        updated_at_ns: i64,
+        update_count: u64,
+    ) -> Self {
+        Self {
+            metadata,
+            created_at_ns: Some(created_at_ns),
+            updated_at_ns,
+            update_count: Some(update_count.max(1)),
         }
     }
 }
@@ -400,11 +422,19 @@ pub struct IndexRow {
     /// existed readable, and empty metadata serializes identically to them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, Vec<u8>>,
+    /// Unix epoch nanoseconds when the row was first created (or re-created
+    /// after deletion); preserved across subsequent updates to the same key.
+    #[serde(default)]
+    pub created_at_ns: i64,
     /// Unix epoch nanoseconds of the mutation that last wrote the row; zero
     /// for rows written before this field existed or by plain Index
     /// projections, which carry no per-row mutation time.
     #[serde(default)]
     pub updated_at_ns: i64,
+    /// Monotonic per-row write counter: 1 on initial insert, incremented by 1
+    /// on each subsequent distinct-cursor update to the same key.
+    #[serde(default = "default_row_update_count")]
+    pub update_count: u64,
 }
 
 #[derive(Debug, Error)]
@@ -672,15 +702,6 @@ impl IndexStore for FjallIndexStore {
         }
         let key = primary_key(reference)?;
         plan_projection_change(reference, &[], entries)?;
-        let row = IndexRow {
-            reference: reference.clone(),
-            payload: payload.to_vec(),
-            entries: entries.to_vec(),
-            conflicted: conflicted.to_vec(),
-            applied_cursor: cursor.to_owned(),
-            metadata: envelope.metadata.clone(),
-            updated_at_ns: envelope.updated_at_ns,
-        };
         let mut tx = self
             .db
             .write_tx()
@@ -689,6 +710,28 @@ impl IndexStore for FjallIndexStore {
             .get(&self.primary, &key)?
             .map(|bytes| serde_json::from_slice::<IndexRow>(&bytes))
             .transpose()?;
+        let (created_at_ns, update_count) = match &previous {
+            None => (
+                envelope.created_at_ns.unwrap_or(envelope.updated_at_ns),
+                envelope.update_count.unwrap_or(1),
+            ),
+            Some(prior) if prior.applied_cursor == cursor => (
+                envelope.created_at_ns.unwrap_or(prior.created_at_ns),
+                envelope.update_count.unwrap_or(prior.update_count),
+            ),
+            Some(prior) => (
+                envelope
+                    .created_at_ns
+                    .unwrap_or(if prior.created_at_ns != 0 {
+                        prior.created_at_ns
+                    } else {
+                        envelope.updated_at_ns
+                    }),
+                envelope
+                    .update_count
+                    .unwrap_or_else(|| prior.update_count.max(1).saturating_add(1)),
+            ),
+        };
         // Conflict evidence merges across applies: ids re-projected by this
         // write clear their mark, ids the caller arbitrated are added, and
         // marks for untouched generations persist.
@@ -704,8 +747,15 @@ impl IndexStore for FjallIndexStore {
             }
         }
         let row = IndexRow {
+            reference: reference.clone(),
+            payload: payload.to_vec(),
+            entries: entries.to_vec(),
             conflicted: merged_conflicted,
-            ..row
+            applied_cursor: cursor.to_owned(),
+            metadata: envelope.metadata.clone(),
+            created_at_ns,
+            updated_at_ns: envelope.updated_at_ns,
+            update_count,
         };
         let encoded = serde_json::to_vec(&row)?;
         if encoded.len() > 4 * 1024 * 1024 {
@@ -828,6 +878,17 @@ impl IndexStore for FjallIndexStore {
                 conflicted
             };
             let target_entries: &[IndexEntry] = if conflicted { &[] } else { &row.entries };
+            let (created_at_ns, update_count) = match &previous {
+                None => (updated_at_ns, 1),
+                Some(prior) => (
+                    if prior.created_at_ns != 0 {
+                        prior.created_at_ns
+                    } else {
+                        updated_at_ns
+                    },
+                    prior.update_count.max(1).saturating_add(1),
+                ),
+            };
             let index_row = IndexRow {
                 reference: row.reference.clone(),
                 payload,
@@ -841,7 +902,9 @@ impl IndexStore for FjallIndexStore {
                     .as_ref()
                     .map(|row| row.metadata.clone())
                     .unwrap_or_default(),
+                created_at_ns,
                 updated_at_ns,
+                update_count,
             };
             let encoded = serde_json::to_vec(&index_row)?;
             if encoded.len() > 4 * 1024 * 1024 {

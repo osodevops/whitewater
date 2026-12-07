@@ -98,16 +98,21 @@ def main():
     meta = row.get("metadata_base64")
     if meta is None or unb64(meta.get("trace", "")) != "t-1" or unb64(meta.get("tenant", "")) != "acme":
         raise AssertionError({"lookup metadata": row})
+    created = row.get("created_at_ns")
     updated = row.get("updated_at_ns")
-    if not updated or not updated.isdigit() or int(updated) <= 0:
+    if not created or not created.isdigit() or int(created) <= 0:
+        raise AssertionError({"lookup created_at_ns": row})
+    if not updated or not updated.isdigit() or int(updated) != int(created):
         raise AssertionError({"lookup updated_at_ns": row})
+    if row.get("update_count") != 1:
+        raise AssertionError({"lookup update_count": row})
 
     # 2. get-by over the named key carries the same metadata envelope.
     status, by = post(ENDPOINTS[2], "/v1/state-stores/get-by", {"store": store, "named_key": "dept", "values": [{"kind": "text", "value": "eng"}]})
     if status != 200 or len(by.get("rows", [])) != 1:
         raise AssertionError({"get-by": by})
     grow = by["rows"][0]
-    if unb64(grow.get("metadata_base64", {}).get("trace", "")) != "t-1" or not grow.get("updated_at_ns", "0").isdigit():
+    if unb64(grow.get("metadata_base64", {}).get("trace", "")) != "t-1" or not grow.get("updated_at_ns", "0").isdigit() or grow.get("created_at_ns") != created or grow.get("update_count") != 1:
         raise AssertionError({"get-by row": grow})
 
     # 3. iterate surfaces the metadata + update time in key order.
@@ -115,7 +120,7 @@ def main():
     if status != 200 or len(page.get("rows", [])) != 1:
         raise AssertionError({"iterate": page})
     irow = page["rows"][0]
-    if unb64(irow.get("metadata_base64", {}).get("tenant", "")) != "acme" or int(irow.get("updated_at_ns", "0")) <= 0:
+    if unb64(irow.get("metadata_base64", {}).get("tenant", "")) != "acme" or int(irow.get("updated_at_ns", "0")) <= 0 or irow.get("created_at_ns") != created or irow.get("update_count") != 1:
         raise AssertionError({"iterate row": irow})
 
     # 4. A rewrite without metadata replaces the row wholesale.
@@ -130,6 +135,8 @@ def main():
         time.sleep(0.5)
     if row.get("metadata_base64"):
         raise AssertionError({"metadata must clear on rewrite": row})
+    if row.get("created_at_ns") != created or int(row.get("updated_at_ns", "0")) < int(created) or row.get("update_count") != 2:
+        raise AssertionError({"rewrite must preserve created_at_ns and increment update_count": row})
 
     # 5. Oversized metadata is refused as a bad request, not journaled.
     status, refusal = post(
@@ -183,8 +190,8 @@ def main():
         row = seen[f"order-{index}"]
         if unb64(row.get("metadata_base64", {}).get("trace", "")) != f"feed-trace-{index}":
             raise AssertionError({"feed-derived metadata missing": row})
-        if int(row.get("updated_at_ns", "0")) <= 0:
-            raise AssertionError({"feed-derived updated_at_ns missing": row})
+        if int(row.get("created_at_ns", "0")) <= 0 or int(row.get("updated_at_ns", "0")) <= 0 or row.get("update_count") != 1:
+            raise AssertionError({"feed-derived lifecycle fields missing": row})
 
     print(json.dumps({
         "status": "ok",

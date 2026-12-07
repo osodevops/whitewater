@@ -1129,9 +1129,12 @@ a put replaces the row's metadata wholesale, and omitting it writes a
 row without metadata. Feed-sourced stores propagate the source record's
 Metadata onto their rows during replay. Every read surface —
 `/v1/state-stores/lookup`, `/get-by`, and `/iterate` — returns the row's
-`metadata_base64` alongside `updated_at_ns` (decimal-string Unix
-nanoseconds of the mutation that last wrote the row), giving rows the
-same envelope shape as Feed records.
+`metadata_base64` alongside `created_at_ns` (decimal-string Unix
+nanoseconds when the row was created), `updated_at_ns` (decimal-string
+Unix nanoseconds of the mutation that last wrote the row), and
+`update_count` (monotonic per-row write counter, starting at `1` on
+creation and incrementing on each subsequent update), giving rows the
+same envelope shape as Feed records plus built-in lifecycle counters.
 
 ## Inspect Active Range placement
 
