@@ -142,7 +142,7 @@
       },
       "response": {
         "results": "WriterAppendResponse[]",
-        "feedback": "WriterServerFeedback (+ route_epoch u64; x-whitewater-route-epoch header on FSB1 and JSON)"
+        "feedback": "WriterServerFeedback (+ route_epoch u64, queue_depth u64, commit_latency_us u64; x-whitewater-route-epoch header on FSB1 and JSON)"
       },
       "errors": [
         "conflict(409)",

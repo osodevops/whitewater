@@ -16733,6 +16733,9 @@ async fn writer_batch_append_inner(
             .unwrap_or(0),
         None => 0,
     };
+    state
+        .demand
+        .record_commit_latency_us(_timer.elapsed().as_micros() as u64);
     let mut feedback = writer_feedback(&state.demand, hot_key);
     feedback.route_epoch = route_epoch;
     Ok(Json(WriterBatchAppendResponse { results, feedback }))
@@ -18269,6 +18272,8 @@ fn writer_feedback(demand: &DemandMetrics, hot_key: bool) -> WriterServerFeedbac
         max_frame_bytes: crate::codec::MAX_FRAME_BYTES,
         hot_key,
         route_epoch: 0,
+        queue_depth: snapshot.requests_in_flight,
+        commit_latency_us: demand.commit_latency_ewma_us(),
     };
     if hot_key {
         // A flagged hot Key cannot be parallelized without relaxing same-Key

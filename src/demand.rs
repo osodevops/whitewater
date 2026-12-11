@@ -21,6 +21,7 @@ struct DemandCounters {
     requests_in_flight: AtomicU64,
     appends_total: AtomicU64,
     append_bytes_total: AtomicU64,
+    commit_latency_ewma_us: AtomicU64,
     reads_total: AtomicU64,
     records_read_total: AtomicU64,
     range_appends: Mutex<BTreeMap<RangeId, RangeAppendWindow>>,
@@ -127,6 +128,25 @@ impl DemandMetrics {
         self.inner
             .append_bytes_total
             .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// Fold one committed append round's duration (microseconds) into the
+    /// Node's EWMA commit-latency signal surfaced on `writer_feedback`.
+    pub fn record_commit_latency_us(&self, latency_us: u64) {
+        let sample = latency_us.max(1);
+        let prev = self.inner.commit_latency_ewma_us.load(Ordering::Relaxed);
+        let next = if prev == 0 {
+            sample
+        } else {
+            (prev.saturating_mul(4).saturating_add(sample)) / 5
+        };
+        self.inner
+            .commit_latency_ewma_us
+            .store(next, Ordering::Relaxed);
+    }
+
+    pub fn commit_latency_ewma_us(&self) -> u64 {
+        self.inner.commit_latency_ewma_us.load(Ordering::Relaxed)
     }
 
     pub fn record_range_append(&self, range_id: RangeId, key: &[u8], bytes: usize) {
