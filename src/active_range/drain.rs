@@ -350,7 +350,8 @@ impl StorageDrainSupervisor {
             if matches!(
                 plan.moves[0],
                 Command::PrepareFollowerMove { .. } | Command::PrepareOwnerMove { .. }
-            ) {
+            ) && !self.control.resumes_staged_move_plan(&plan.moves[0]).await
+            {
                 let pending = self.control.pending_move_plan_count().await;
                 if pending >= self.move_budget {
                     return StorageDrainStatus::Throttled {

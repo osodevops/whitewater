@@ -1,6 +1,7 @@
 name: whitewater-pipe
 
 x-node: &node
+  image: whitewater-verify-node:latest
   build:
     context: .
   environment: &node-environment

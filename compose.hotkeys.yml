@@ -1,6 +1,7 @@
 name: whitewater-hotkeys
 
 x-node: &node
+  image: whitewater-verify-node:latest
   build:
     context: .
   environment: &node-environment

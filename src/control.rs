@@ -2884,6 +2884,32 @@ impl ControlController {
         state.range_move_plans.len() + state.owner_move_plans.len()
     }
 
+    /// Whether `command` resumes an already-staged move plan for the same
+    /// range and target replicas rather than starting a new move.
+    pub async fn resumes_staged_move_plan(&self, command: &Command) -> bool {
+        let state = self.state_lock("resumes_staged_move_plan").await;
+        match command {
+            Command::PrepareFollowerMove {
+                range_id,
+                removed_replica,
+                replacement_replica,
+                ..
+            } => state.range_move_plans.get(range_id).is_some_and(|plan| {
+                &plan.removed_replica == removed_replica
+                    && &plan.replacement_replica == replacement_replica
+            }),
+            Command::PrepareOwnerMove {
+                range_id,
+                new_owner,
+                ..
+            } => state
+                .owner_move_plans
+                .get(range_id)
+                .is_some_and(|plan| &plan.candidate_assignment.owner == new_owner),
+            _ => false,
+        }
+    }
+
     fn select_fixed_active_range(
         &self,
         state: &CatalogState,
