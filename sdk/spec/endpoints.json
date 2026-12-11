@@ -142,10 +142,30 @@
       },
       "response": {
         "results": "WriterAppendResponse[]",
-        "feedback": "WriterServerFeedback"
+        "feedback": "WriterServerFeedback (+ route_epoch u64; x-whitewater-route-epoch header on FSB1 and JSON)"
       },
       "errors": [
         "conflict(409)",
+        "unavailable(503)"
+      ]
+    },
+    {
+      "op": "writer.routes",
+      "method": "POST",
+      "path": "/v1/writers/routes",
+      "auth": "write on target Feed",
+      "request": {
+        "writer": "name"
+      },
+      "response": {
+        "feed_id": "uuid",
+        "feed": "name",
+        "route_epoch": "u64 (monotonic across splits, merges, and owner moves)",
+        "routes": "[{range_id, start, end_exclusive, owner, ownership_epoch}]"
+      },
+      "errors": [
+        "bad_request(400) unknown writer/feed",
+        "forbidden(403)",
         "unavailable(503)"
       ]
     },

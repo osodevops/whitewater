@@ -14,6 +14,11 @@ pub struct WriterServerFeedback {
     /// load for this Key rather than scaling batch sizes.
     #[serde(default)]
     pub hot_key: bool,
+    /// Monotonic placement/route epoch for the target Feed: advances on every
+    /// Active Range split, merge, or owner move so SDK Writers can refresh
+    /// their cached `(end_exclusive, owner)` table only when topology changes.
+    #[serde(default)]
+    pub route_epoch: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +112,7 @@ mod tests {
             retry_after_ms: 50,
             max_frame_bytes: 64_000,
             hot_key: false,
+            route_epoch: 0,
         };
         policy.observe_retry(true);
         let pressured = policy.plan(Some(&feedback));

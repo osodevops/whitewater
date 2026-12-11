@@ -752,6 +752,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/state-stores/replay", post(state_store_replay))
         .route("/v1/indexes/query", post(index_query))
         .route("/v1/writers/append", post(writer_session_append))
+        .route("/v1/writers/routes", post(writer_routes))
         .route(
             "/v1/writers/append-batch",
             post(writer_batch_append).layer(DefaultBodyLimit::max(MAX_WRITER_BATCH_BODY_BYTES)),
@@ -16475,7 +16476,18 @@ fn encode_writer_batch_response_frames(response: &WriterBatchAppendResponse) -> 
         buf.extend_from_slice(&(cursor_bytes.len() as u16).to_be_bytes());
         buf.extend_from_slice(cursor_bytes);
     }
-    ([(header::CONTENT_TYPE, FRAMES_MEDIA_TYPE)], buf).into_response()
+    let route_epoch = response.feedback.route_epoch.to_string();
+    (
+        [
+            (header::CONTENT_TYPE, FRAMES_MEDIA_TYPE.to_owned()),
+            (
+                axum::http::HeaderName::from_static("x-whitewater-route-epoch"),
+                route_epoch,
+            ),
+        ],
+        buf,
+    )
+        .into_response()
 }
 
 async fn writer_batch_append(
@@ -16543,8 +16555,49 @@ async fn writer_batch_append(
     if wants_binary {
         Ok(encode_writer_batch_response_frames(&response))
     } else {
-        Ok(Json(response).into_response())
+        let route_epoch = response.feedback.route_epoch.to_string();
+        Ok((
+            [(
+                axum::http::HeaderName::from_static("x-whitewater-route-epoch"),
+                route_epoch,
+            )],
+            Json(response),
+        )
+            .into_response())
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriterRoutesRequest {
+    writer: String,
+}
+
+async fn writer_routes(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<WriterRoutesRequest>,
+) -> Result<Json<crate::control::WriterRouteTable>, ApiError> {
+    authenticate_credential(&state, &headers)?;
+    let writer = writer_when_applied(
+        &state.control,
+        &request.writer,
+        state.control_plane.is_some(),
+    )
+    .await
+    .ok_or_else(|| ApiError::bad_request(format!("Writer does not exist: {}", request.writer)))?;
+    let feed = state
+        .control
+        .active_feed_by_id(writer.feed_id)
+        .await
+        .ok_or_else(|| ApiError::bad_request("Writer Feed does not exist"))?;
+    authorize_namespace(&state, &headers, &feed.name, PermissionAction::Write)?;
+    let table = state
+        .control
+        .writer_route_table(feed.feed_id)
+        .await
+        .ok_or_else(|| ApiError::unavailable("Active Range route table is unavailable"))?;
+    Ok(Json(table))
 }
 
 async fn writer_batch_append_inner(
@@ -16671,10 +16724,18 @@ async fn writer_batch_append_inner(
         .map(|result| result.expect("every range group produced results"))
         .collect();
     let hot_key = results.iter().any(|result| result.feedback.hot_key);
-    Ok(Json(WriterBatchAppendResponse {
-        results,
-        feedback: writer_feedback(&state.demand, hot_key),
-    }))
+    let route_epoch = match cache.feeds.keys().next().copied() {
+        Some(feed_id) => state
+            .control
+            .writer_route_table(feed_id)
+            .await
+            .map(|table| table.route_epoch)
+            .unwrap_or(0),
+        None => 0,
+    };
+    let mut feedback = writer_feedback(&state.demand, hot_key);
+    feedback.route_epoch = route_epoch;
+    Ok(Json(WriterBatchAppendResponse { results, feedback }))
 }
 
 async fn feed_when_applied(
@@ -18207,6 +18268,7 @@ fn writer_feedback(demand: &DemandMetrics, hot_key: bool) -> WriterServerFeedbac
         retry_after_ms: if pressure > 0.9 { 50 } else { 0 },
         max_frame_bytes: crate::codec::MAX_FRAME_BYTES,
         hot_key,
+        route_epoch: 0,
     };
     if hot_key {
         // A flagged hot Key cannot be parallelized without relaxing same-Key

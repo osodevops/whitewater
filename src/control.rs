@@ -796,6 +796,60 @@ pub enum DistributaryRunState {
     Stalled,
 }
 
+/// One Active Range route hint for SDK range-affine owner-direct batching.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WriterRangeRouteHint {
+    pub range_id: RangeId,
+    pub start: KeyToken,
+    pub end_exclusive: Option<KeyToken>,
+    pub owner: StorageNodeId,
+    pub ownership_epoch: OwnershipEpoch,
+}
+
+/// Monotonic route-version token and range-route table for a Feed.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WriterRouteTable {
+    pub feed_id: Uuid,
+    pub feed: String,
+    pub route_epoch: u64,
+    pub routes: Vec<WriterRangeRouteHint>,
+}
+
+fn build_writer_route_table(state: &CatalogState, feed_id: Uuid) -> Option<WriterRouteTable> {
+    let feed = state
+        .feeds
+        .get(&feed_id)
+        .filter(|feed| feed.status == ResourceStatus::Active)?;
+    let map = state.range_maps.get(&feed_id)?;
+    let mut max_gen = 0_u64;
+    let mut sum_epoch = 0_u64;
+    let mut routes = Vec::with_capacity(map.routes().len());
+    for route in map.routes() {
+        let assignment = state
+            .range_assignments
+            .get(&route.range_id)
+            .or_else(|| state.active_ranges.get(&feed_id))?;
+        max_gen = max_gen.max(route.generation.value());
+        sum_epoch = sum_epoch.saturating_add(assignment.ownership_epoch.value());
+        routes.push(WriterRangeRouteHint {
+            range_id: route.range_id,
+            start: route.bounds.start,
+            end_exclusive: route.bounds.end_exclusive,
+            owner: assignment.owner.clone(),
+            ownership_epoch: assignment.ownership_epoch,
+        });
+    }
+    let route_epoch = (max_gen << 20)
+        .saturating_add(sum_epoch.saturating_mul(257))
+        .saturating_add(routes.len() as u64);
+    Some(WriterRouteTable {
+        feed_id,
+        feed: feed.name.clone(),
+        route_epoch,
+        routes,
+    })
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WriterDefinition {
     pub writer_id: Uuid,
@@ -4263,6 +4317,11 @@ impl ControlController {
             .cloned()
     }
 
+    pub async fn writer_route_table(&self, feed_id: Uuid) -> Option<WriterRouteTable> {
+        let state = self.state_lock("writer_route_table").await;
+        build_writer_route_table(&state, feed_id)
+    }
+
     pub async fn active_range_map(&self, feed_id: Uuid) -> Option<RangeMap> {
         self.state_lock("active_range_map")
             .await
@@ -5026,10 +5085,17 @@ impl ControlController {
                 definition.next_sequence = 1;
                 definition.range_next_sequences.clear();
                 definition.session_active = true;
-                Ok((
-                    format!("opened Writer session {writer}"),
-                    json!(definition.clone()),
-                ))
+                let feed_id = definition.feed_id;
+                let mut data = json!(definition.clone());
+                if let (Some(object), Some(table)) = (
+                    data.as_object_mut(),
+                    build_writer_route_table(state, feed_id),
+                ) {
+                    object.insert("feed_name".to_owned(), json!(table.feed));
+                    object.insert("route_epoch".to_owned(), json!(table.route_epoch));
+                    object.insert("range_routes".to_owned(), json!(table.routes));
+                }
+                Ok((format!("opened Writer session {writer}"), data))
             }
             Command::AllocateWriterSequence {
                 writer,
@@ -17753,5 +17819,16 @@ mod tests {
             3,
             "two splits on a 3-Node Feed must spread ownership 1-per-Node"
         );
+        let table = control.writer_route_table(feed.feed_id).await.unwrap();
+        assert_eq!(table.routes.len(), 3);
+        assert!(table.route_epoch > (2 << 20));
+        let opened = control
+            .execute("CREATE WRITER orders.w TO orders.events; OPEN WRITER SESSION orders.w;")
+            .await
+            .unwrap();
+        let data = &opened.results[1].data;
+        assert_eq!(data["feed_name"], "orders.events");
+        assert_eq!(data["route_epoch"], table.route_epoch);
+        assert_eq!(data["range_routes"].as_array().unwrap().len(), 3);
     }
 }
