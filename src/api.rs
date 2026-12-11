@@ -15128,7 +15128,8 @@ impl DrainMoveDriver for AdminDrainDriver {
                 self.post("/v1/admin/subscriptions/move-progress", &command)
                     .await
             }
-            command @ crate::control::Command::MovePipeComputeLease { .. } => {
+            command @ (crate::control::Command::MovePipeComputeLease { .. }
+            | crate::control::Command::MoveDistributaryLease { .. }) => {
                 self.post(
                     "/v1/admin/commands",
                     &CommandBatchRequest {

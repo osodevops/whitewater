@@ -242,6 +242,10 @@ impl StorageDrainExecutor {
                     .await
                     .map_err(StorageDrainError::Command)?;
             }
+            command @ (Command::MovePipeComputeLease { .. }
+            | Command::MoveDistributaryLease { .. }) => {
+                self.execute(command).await?;
+            }
             _ => return Err(StorageDrainError::UnexpectedCommand),
         }
         Ok(())
@@ -293,6 +297,8 @@ pub struct StorageDrainSupervisor {
     driver: Arc<dyn DrainMoveDriver>,
     max_steps_per_node: usize,
     move_budget: usize,
+    demand: Option<crate::demand::DemandMetrics>,
+    slo_commit_latency_budget_us: Option<u64>,
 }
 
 impl StorageDrainSupervisor {
@@ -302,6 +308,8 @@ impl StorageDrainSupervisor {
             driver,
             max_steps_per_node: MAX_DRAIN_STEPS,
             move_budget: DEFAULT_MOVE_BUDGET,
+            demand: None,
+            slo_commit_latency_budget_us: None,
         }
     }
 
@@ -313,6 +321,23 @@ impl StorageDrainSupervisor {
     pub fn with_move_budget(mut self, move_budget: usize) -> Self {
         self.move_budget = move_budget.max(1);
         self
+    }
+
+    pub fn with_slo_budget(
+        mut self,
+        demand: crate::demand::DemandMetrics,
+        max_commit_latency_us: u64,
+    ) -> Self {
+        self.demand = Some(demand);
+        self.slo_commit_latency_budget_us = Some(max_commit_latency_us.max(1));
+        self
+    }
+
+    fn slo_breached(&self) -> bool {
+        match (&self.demand, self.slo_commit_latency_budget_us) {
+            (Some(demand), Some(limit_us)) => demand.commit_latency_ewma_us() > limit_us,
+            _ => false,
+        }
     }
 
     /// Drains every marked Node until its plan is exhausted, one Node at a
@@ -353,7 +378,7 @@ impl StorageDrainSupervisor {
             ) && !self.control.resumes_staged_move_plan(&plan.moves[0]).await
             {
                 let pending = self.control.pending_move_plan_count().await;
-                if pending >= self.move_budget {
+                if pending >= self.move_budget || self.slo_breached() {
                     return StorageDrainStatus::Throttled {
                         pending_plans: pending,
                     };

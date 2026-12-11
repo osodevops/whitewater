@@ -998,3 +998,99 @@ async fn supervisor_throttles_movement_while_the_budget_is_exhausted() {
     };
     assert!(report.ready_to_retire);
 }
+
+#[tokio::test]
+async fn supervisor_drains_pipe_compute_and_distributary_leases() {
+    let fixture = Fixture::new().await;
+    fixture.create_feed_and_subscription().await;
+    let feed_id = fixture.feed_id().await;
+    fixture.seed_committed(feed_id).await;
+    fixture
+        .control
+        .execute("CREATE FEED orders.out;")
+        .await
+        .unwrap();
+    fixture
+        .control
+        .execute_commands(vec![Command::DefinePipe {
+            name: "orders.forward".to_owned(),
+            subscription: "orders.billing".to_owned(),
+            output_feed: Some("orders.out".to_owned()),
+            output_store: None,
+            quarantine_feed: None,
+            emit_feed: None,
+            operation: Box::new(whitewater::control::PipeOperation::Forward),
+        }])
+        .await
+        .unwrap();
+    let pipe = fixture
+        .control
+        .active_pipe_by_name("orders.forward")
+        .await
+        .unwrap();
+    let lease = fixture
+        .control
+        .pipe_compute_lease(pipe.pipe_id)
+        .await
+        .unwrap();
+    let drained = lease.owner.clone();
+
+    fixture
+        .control
+        .execute(&format!("DRAIN STORAGE NODE {drained};"))
+        .await
+        .unwrap();
+    let outcomes = fixture.supervisor().tick().await;
+    let StorageDrainStatus::Drained(report) = &outcomes[0].status else {
+        panic!("expected a drain report: {:?}", outcomes[0].status)
+    };
+    assert!(report.ready_to_retire);
+    let moved_lease = fixture
+        .control
+        .pipe_compute_lease(pipe.pipe_id)
+        .await
+        .unwrap();
+    assert_ne!(moved_lease.owner, drained);
+}
+
+#[tokio::test]
+async fn supervisor_throttles_movement_when_commit_latency_exceeds_slo_budget() {
+    let fixture = Fixture::new().await;
+    fixture.create_feed_and_subscription().await;
+    let feed_id = fixture.feed_id().await;
+    fixture.seed_committed(feed_id).await;
+    let original = fixture
+        .control
+        .active_range_assignment(feed_id)
+        .await
+        .unwrap();
+    let drained = original.owner.clone();
+    fixture
+        .control
+        .execute(&format!("DRAIN STORAGE NODE {drained};"))
+        .await
+        .unwrap();
+
+    let demand = whitewater::demand::DemandMetrics::default();
+    demand.record_commit_latency_us(120_000);
+    let supervisor = fixture.supervisor().with_slo_budget(demand.clone(), 50_000);
+    let throttled = supervisor.tick().await;
+    assert!(matches!(
+        throttled[0].status,
+        StorageDrainStatus::Throttled { .. }
+    ));
+
+    // Once commit latency recovers inside the 50ms SLO budget, drain proceeds.
+    for _ in 0..20 {
+        demand.record_commit_latency_us(2_000);
+    }
+    assert!(demand.commit_latency_ewma_us() <= 50_000);
+    let completed = supervisor.tick().await;
+    let StorageDrainStatus::Drained(report) = &completed[0].status else {
+        panic!(
+            "expected drain completion after SLO recovery: {:?}",
+            completed[0].status
+        )
+    };
+    assert!(report.ready_to_retire);
+}

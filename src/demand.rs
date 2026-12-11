@@ -587,6 +587,85 @@ impl DemandMetrics {
             records_read_total: self.inner.records_read_total.load(Ordering::Relaxed),
         }
     }
+
+    /// Join self-reported [`crate::node::NodeCapabilities`] and
+    /// [`crate::node::NodeCapacity`] with live [`DemandMetrics`] into
+    /// capability-specific pressure readings (`0.0..=1.0`) and name the
+    /// primary constrained role when pressure exceeds `0.5`.
+    pub fn role_pressure(
+        &self,
+        capabilities: crate::node::NodeCapabilities,
+        capacity: &crate::node::NodeCapacity,
+    ) -> RolePressureReading {
+        let snap = self.snapshot();
+        let storage_pressure = if !capabilities.storage {
+            0.0
+        } else {
+            let disk_util = if capacity.disk_total_bytes > 0 {
+                let used = capacity
+                    .disk_total_bytes
+                    .saturating_sub(capacity.disk_free_bytes);
+                (used as f64 / capacity.disk_total_bytes as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let commit_util = (self.commit_latency_ewma_us() as f64 / 100_000.0).clamp(0.0, 1.0);
+            let write_util =
+                (snap.append_bytes_total as f64 / (256.0 * 1024.0 * 1024.0)).clamp(0.0, 1.0);
+            disk_util.max((commit_util * 0.6 + write_util * 0.4).clamp(0.0, 1.0))
+        };
+
+        let compute_pressure = if !capabilities.compute {
+            0.0
+        } else {
+            let cores = capacity.cpu_cores.max(1) as f64;
+            let pipe_ns: u64 = self
+                .pipe_drive_telemetry()
+                .values()
+                .map(|row| row.drive_wall_ns_total)
+                .sum();
+            let index_ops: u64 = self
+                .index_query_telemetry()
+                .values()
+                .map(|row| row.exact_queries.saturating_add(row.range_queries))
+                .sum();
+            let cpu_util = (pipe_ns as f64 / (cores * 10_000_000_000.0)).clamp(0.0, 1.0);
+            let idx_util = (index_ops as f64 / (cores * 5_000.0)).clamp(0.0, 1.0);
+            cpu_util.max(idx_util)
+        };
+
+        let gateway_pressure = if !capabilities.gateway {
+            0.0
+        } else {
+            let inflight_util = (snap.requests_in_flight as f64 / 100.0).clamp(0.0, 1.0);
+            let egress_records = snap.records_read_total;
+            let egress_util = (egress_records as f64 / 500_000.0).clamp(0.0, 1.0);
+            inflight_util.max(egress_util * 0.5)
+        };
+
+        let mut ranked = [
+            ("storage", storage_pressure),
+            ("compute", compute_pressure),
+            ("gateway", gateway_pressure),
+        ];
+        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let constrained_role = (ranked[0].1 >= 0.5).then(|| ranked[0].0.to_owned());
+        RolePressureReading {
+            storage_pressure,
+            compute_pressure,
+            gateway_pressure,
+            constrained_role,
+        }
+    }
+}
+
+/// Capability-joined pressure reading across storage, compute, and gateway roles.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct RolePressureReading {
+    pub storage_pressure: f64,
+    pub compute_pressure: f64,
+    pub gateway_pressure: f64,
+    pub constrained_role: Option<String>,
 }
 
 /// One Pipe drive cycle's measured cost on this Node: input folded, the
@@ -1615,5 +1694,24 @@ mod tests {
         assert!(metrics.feed_move_totals().is_empty());
         assert!(metrics.range_read_totals().is_empty());
         assert!(metrics.range_pressure_totals().is_empty());
+    }
+
+    #[test]
+    fn role_pressure_joins_capabilities_capacity_and_demand() {
+        let metrics = DemandMetrics::default();
+        metrics.record_commit_latency_us(85_000);
+        let cap = crate::node::NodeCapacity {
+            cpu_cores: 4,
+            memory_bytes: 8 << 30,
+            disk_total_bytes: 100 << 30,
+            disk_free_bytes: 15 << 30,
+            network_mbps: 1_000,
+            failure_domain: "zone-a".to_owned(),
+        };
+        let all = metrics.role_pressure(crate::node::NodeCapabilities::all(), &cap);
+        assert!(all.storage_pressure >= 0.85);
+        assert_eq!(all.constrained_role.as_deref(), Some("storage"));
+        let stateless = metrics.role_pressure(crate::node::NodeCapabilities::stateless(), &cap);
+        assert_eq!(stateless.storage_pressure, 0.0);
     }
 }
