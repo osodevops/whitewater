@@ -1196,6 +1196,221 @@ pub fn classify_baseline(samples: &[BaselineEvidence]) -> BaselineReport {
     }
 }
 
+// --- Policy-gated Advisor action proposals & ledger --------------------
+
+/// Pre-approved low-risk operational actions the Advisor may propose.
+/// Destructive actions (`drop_feed`, `retire_storage_node`, `clear_store`)
+/// are excluded from the allowlist and cannot be represented or executed.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AdvisorActionKind {
+    SplitActiveRange {
+        feed: String,
+        split_at: String,
+    },
+    DrainStorageNode {
+        node: String,
+    },
+    UndrainStorageNode {
+        node: String,
+    },
+    MovePipeComputeLease {
+        pipe: String,
+        new_owner: String,
+        expected_compute_epoch: u64,
+    },
+    ResumePipe {
+        pipe: String,
+    },
+}
+
+impl AdvisorActionKind {
+    /// Validate whether an action tag is on the Advisor policy allowlist.
+    pub fn is_allowlisted_tag(tag: &str) -> bool {
+        matches!(
+            tag,
+            "split_active_range"
+                | "drain_storage_node"
+                | "undrain_storage_node"
+                | "move_pipe_compute_lease"
+                | "resume_pipe"
+        )
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ProposalStatus {
+    Proposed,
+    Approved {
+        approved_by: String,
+        approved_at_ns: i64,
+    },
+    Executed {
+        executed_at_ns: i64,
+    },
+    Rejected {
+        rejected_by: String,
+        reason: String,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdvisorActionProposal {
+    pub proposal_id: uuid::Uuid,
+    pub target: String,
+    pub action: AdvisorActionKind,
+    pub evidence: String,
+    pub preconditions: Vec<String>,
+    pub rollback: String,
+    pub created_at_ns: i64,
+    pub status: ProposalStatus,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdvisorAuditEntry {
+    pub proposal_id: uuid::Uuid,
+    pub event: String,
+    pub actor: String,
+    pub timestamp_ns: i64,
+    pub detail: String,
+}
+
+const MAX_ADVISOR_PROPOSALS: usize = 256;
+const MAX_ADVISOR_AUDIT_ENTRIES: usize = 1_024;
+
+/// Idempotent, human-approval-gated action ledger with a kill switch and
+/// bounded immutable audit trail. No proposal executes by default.
+#[derive(Default)]
+pub struct AdvisorActionLedger {
+    kill_switch: std::sync::atomic::AtomicBool,
+    proposals: std::sync::Mutex<BTreeMap<uuid::Uuid, AdvisorActionProposal>>,
+    audit: std::sync::Mutex<std::collections::VecDeque<AdvisorAuditEntry>>,
+}
+
+impl AdvisorActionLedger {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_kill_switch(&self, engaged: bool) {
+        self.kill_switch
+            .store(engaged, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn kill_switch_engaged(&self) -> bool {
+        self.kill_switch.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn record_audit(
+        &self,
+        proposal_id: uuid::Uuid,
+        event: &str,
+        actor: &str,
+        timestamp_ns: i64,
+        detail: String,
+    ) {
+        if let Ok(mut audit) = self.audit.lock() {
+            audit.push_back(AdvisorAuditEntry {
+                proposal_id,
+                event: event.to_owned(),
+                actor: actor.to_owned(),
+                timestamp_ns,
+                detail,
+            });
+            while audit.len() > MAX_ADVISOR_AUDIT_ENTRIES {
+                audit.pop_front();
+            }
+        }
+    }
+
+    pub fn propose(&self, mut proposal: AdvisorActionProposal) -> AdvisorActionProposal {
+        proposal.status = ProposalStatus::Proposed;
+        let mut map = self.proposals.lock().expect("advisor proposals");
+        if let Some(existing) = map.get(&proposal.proposal_id) {
+            return existing.clone();
+        }
+        while map.len() >= MAX_ADVISOR_PROPOSALS {
+            if let Some(first_key) = map.keys().next().copied() {
+                map.remove(&first_key);
+            }
+        }
+        map.insert(proposal.proposal_id, proposal.clone());
+        drop(map);
+        self.record_audit(
+            proposal.proposal_id,
+            "proposed",
+            "advisor",
+            proposal.created_at_ns,
+            proposal.target.clone(),
+        );
+        proposal
+    }
+
+    pub fn approve(
+        &self,
+        proposal_id: uuid::Uuid,
+        actor: &str,
+        now_ns: i64,
+    ) -> Result<AdvisorActionProposal, String> {
+        let mut map = self.proposals.lock().expect("advisor proposals");
+        let proposal = map
+            .get_mut(&proposal_id)
+            .ok_or_else(|| "unknown proposal".to_owned())?;
+        if !matches!(proposal.status, ProposalStatus::Proposed) {
+            return Err("proposal is not in proposed state".to_owned());
+        }
+        proposal.status = ProposalStatus::Approved {
+            approved_by: actor.to_owned(),
+            approved_at_ns: now_ns,
+        };
+        let out = proposal.clone();
+        drop(map);
+        self.record_audit(proposal_id, "approved", actor, now_ns, out.target.clone());
+        Ok(out)
+    }
+
+    pub fn mark_executed(
+        &self,
+        proposal_id: uuid::Uuid,
+        now_ns: i64,
+    ) -> Result<AdvisorActionProposal, String> {
+        if self.kill_switch_engaged() {
+            return Err("Advisor kill switch is engaged; execution refused".to_owned());
+        }
+        let mut map = self.proposals.lock().expect("advisor proposals");
+        let proposal = map
+            .get_mut(&proposal_id)
+            .ok_or_else(|| "unknown proposal".to_owned())?;
+        match &proposal.status {
+            ProposalStatus::Executed { .. } => return Ok(proposal.clone()),
+            ProposalStatus::Approved { .. } => {
+                proposal.status = ProposalStatus::Executed {
+                    executed_at_ns: now_ns,
+                };
+            }
+            _ => return Err("proposal requires human approval before execution".to_owned()),
+        }
+        let out = proposal.clone();
+        drop(map);
+        self.record_audit(
+            proposal_id,
+            "executed",
+            "actuator",
+            now_ns,
+            out.target.clone(),
+        );
+        Ok(out)
+    }
+
+    pub fn audit_entries(&self) -> Vec<AdvisorAuditEntry> {
+        self.audit
+            .lock()
+            .map(|a| a.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1636,5 +1851,48 @@ mod tests {
         let decoded: DiagnosticsReport =
             serde_json::from_value(value).expect("report must decode its own schema");
         assert_eq!(decoded, report);
+    }
+
+    #[test]
+    fn action_ledger_requires_human_approval_enforces_kill_switch_and_dedupes_execution() {
+        assert!(AdvisorActionKind::is_allowlisted_tag("split_active_range"));
+        assert!(!AdvisorActionKind::is_allowlisted_tag("drop_feed"));
+        assert!(!AdvisorActionKind::is_allowlisted_tag(
+            "retire_storage_node"
+        ));
+
+        let ledger = AdvisorActionLedger::new();
+        let id = uuid::Uuid::from_u128(42);
+        let proposal = ledger.propose(AdvisorActionProposal {
+            proposal_id: id,
+            target: "writers/orders.events".to_owned(),
+            action: AdvisorActionKind::SplitActiveRange {
+                feed: "orders.events".to_owned(),
+                split_at: "80000000000000000000000000000000".to_owned(),
+            },
+            evidence: "sustained hot-Key pressure".to_owned(),
+            preconditions: vec!["RF3 quorum healthy".to_owned()],
+            rollback: "merge adjacent ranges after cooldown".to_owned(),
+            created_at_ns: 100,
+            status: ProposalStatus::Proposed,
+        });
+        assert_eq!(proposal.status, ProposalStatus::Proposed);
+        assert!(ledger.mark_executed(id, 150).is_err());
+
+        ledger.approve(id, "operator-alice", 200).unwrap();
+        ledger.set_kill_switch(true);
+        assert!(ledger.mark_executed(id, 250).is_err());
+
+        ledger.set_kill_switch(false);
+        let executed = ledger.mark_executed(id, 300).unwrap();
+        assert_eq!(
+            executed.status,
+            ProposalStatus::Executed {
+                executed_at_ns: 300
+            }
+        );
+        let replay = ledger.mark_executed(id, 400).unwrap();
+        assert_eq!(replay.status, executed.status);
+        assert_eq!(ledger.audit_entries().len(), 3);
     }
 }
