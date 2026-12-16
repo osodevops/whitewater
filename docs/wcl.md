@@ -1,1518 +1,683 @@
-# Whitewater Control Language v0
+# Whitewater Control Language (WCL) Reference
 
+Whitewater Control Language (WCL) is the declarative control, governance, and operations language for a Whitewater Riverbed. Every WCL statement compiles into a typed `ControlCommand` and executes through the same OpenRaft-backed `ControlController` used by the typed Admin API, `wwctl`, and all six language SDKs (`Java`, `Rust`, `Go`, `.NET`, `Node.js`, `Python`).
 
+> Looking for a condensed prompt/skill sheet for an AI coding assistant? See [`docs/wcl-ai-guide.md`](./wcl-ai-guide.md).
 
-Whitewater Control Language (WCL) is a SQL-inspired declarative language for logical control-plane resources. WCL is submitted through the authenticated Admin API, parses into a typed command model, and executes through the same `ControlController` used by typed HTTP commands, `wwctl`, SDKs, and future MCP interfaces.
+## Contents
 
+1. [Execution Model & Current Scope](#execution-model--current-scope)
+2. [Executing WCL (`wwctl` & HTTP API)](#executing-wcl-wwctl--http-api)
+3. [Lexical & Grammar Primitives](#lexical--grammar-primitives)
+4. [Domains, Feeds & Cryptographic Erasure](#domains-feeds--cryptographic-erasure)
+5. [History Policy & Automatic Retention](#history-policy--automatic-retention)
+6. [Legal Holds](#legal-holds)
+7. [Record Schemas](#record-schemas)
+8. [StateStores](#statestores)
+9. [Secondary Indexes](#secondary-indexes)
+10. [Writers & Writer Sessions](#writers--writer-sessions)
+11. [Readers & Reader Sessions](#readers--reader-sessions)
+12. [Subscriptions](#subscriptions)
+13. [Managed Pipes (Forward, Enrich & Rolling Windows)](#managed-pipes-forward-enrich--rolling-windows)
+14. [Cross-Riverbed Distributaries](#cross-riverbed-distributaries)
+15. [Security, RBAC, API Keys & Audit Trail](#security-rbac-api-keys--audit-trail)
+16. [Inspection, Rename & Drop Lifecycle](#inspection-rename--drop-lifecycle)
+17. [Storage Nodes, Placement & Draining](#storage-nodes-placement--draining)
+18. [Complete End-to-End Example](#complete-end-to-end-example)
+19. [Planned Language Growth](#planned-language-growth)
 
+---
 
-See the [Whitewater Admin API](admin-api.md) for authentication, typed JSON commands, and client examples.
+## Execution Model & Current Scope
 
+- **Authority**: On a standard 3+-Node Riverbed, WCL requests may be sent to any Node; followers forward to the elected Control Plane leader and return `"authority": "control_plane"` only after majority commit. Single-node standalone dev instances report `"authority": "local_prototype"`.
+- **Idempotency**: Supply a UUID `request_id` on `/v1/admin/wcl` (the CLI and SDKs generate one automatically) so retries of the same script never double-apply.
+- **Per-statement commit**: Multi-statement scripts commit one statement at a time in order and stop on the first error. Atomic multi-statement control transactions (`BEGIN CONTROL ... COMMIT`) are planned, not yet implemented.
+- **RBAC enforcement**: Namespace grants and denies (`GRANT`, `DENY`, `REVOKE`) are enforced for issued API-key identities (`ISSUE API KEY ... ROLE ...`) across both control and data-plane endpoints. The bootstrap `WHITEWATER_ADMIN_API_KEY` acts as root administrator.
+- **Immutable identity**: Feeds, Domains, StateStores, Readers, Subscriptions, Pipes, and Indexes receive immutable UUIDs. `RENAME` updates the logical name without moving physical files or breaking existing writers/readers/subscriptions.
 
+---
 
-## Prototype status
+## Executing WCL (`wwctl` & HTTP API)
 
+### Execute over HTTP
 
+```bash
+curl -sS -X POST http://127.0.0.1:7071/v1/admin/wcl \
+  -H "Authorization: Bearer $WHITEWATER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"script": "CREATE DOMAIN orders; CREATE FEED orders.events;"}'
+```
 
-WCL v0 uses the persistent three-Node Control Plane in the standard development Riverbed. Requests may reach any Node, are forwarded to the elected leader, and complete after majority commit.
-
-
-
-Current limitations:
-
-
-
-- Multi-statement scripts commit one successful statement at a time through the Control Plane; they are not atomic control transactions yet.
-
-- Namespace grants can be created and explained but are not enforced until API-key principals are implemented.
-
-- `DROP FEED` tombstones catalog metadata and does not purge stored history.
-
-- Writer and Reader definitions are logical resources; prototype Writer and Reader sessions exist over the authenticated API.
-
-- Named Reader Cursors are replicated Control Plane metadata; Subscription definitions are metadata-only (`stage=declared`), with shared progress and member leases still unimplemented.
-
-- WCL-created Feeds use immutable FeedId-based physical storage names, so rename does not move files.
-
-
-
-Every response includes:
-
-
+Response shape:
 
 ```json
-
 {
-
+  "revision": 42,
   "authority": "control_plane",
-
-  "warning": ""
-
+  "warning": "",
+  "results": [
+    { "statement": "CREATE DOMAIN", "message": "created Domain orders", "data": { "..." : "..." } }
+  ]
 }
-
 ```
 
+### Execute with `wwctl`
 
-
-## Execute WCL over HTTP
-
-
+`wwctl` is the authenticated Whitewater CLI and interactive WCL shell. It reads `WHITEWATER_ENDPOINT` (default `http://127.0.0.1:7071`) and `WHITEWATER_API_KEY` from the environment or `--endpoint` / `--api-key`.
 
 ```bash
+# One-shot WCL execution (renders SHOW results as aligned tables by default; use --json for raw JSON)
+wwctl -e "SHOW FEEDS;"
+wwctl -f setup.wcl
+wwctl --json -e "DESCRIBE FEED orders.events;"
 
-curl -X POST http://localhost:7071/v1/admin/wcl \
-
-  -H 'authorization: Bearer whitewater-local-development-admin-key' \
-
-  -H 'content-type: application/json' \
-
-  -d '{
-
-    "script": "CREATE DOMAIN orders; SHOW DOMAINS;"
-
-  }'
-
-```
-
-
-
-## Execute with wwctl
-
-
-
-```bash
-
-export WHITEWATER_API_KEY='whitewater-local-development-admin-key'
-
-
-
+# Interactive shell
 wwctl
-
 ```
 
+#### Intelligent CLI Helpers (Offline & Live)
 
+| Command | Purpose |
+|---|---|
+| `wwctl validate -e "WCL;"` / `-f file.wcl` | **Offline** WCL syntax checker — parses without a running cluster, summarizes every command, and offers "Did you mean...?" hints on errors. |
+| `wwctl cheat [topic]` | **Offline** quick reference (`retention`, `stores`, `pipes`, `subscriptions`, `indexes`, `schemas`, `security`, `nodes`). |
+| `wwctl recipe <name> [flags]` | Generate ready-to-run, commented WCL scripts (`retention`, `pipeline`, `store`, `enrich`, `window`, `rbac`, `legal-hold`). Run `wwctl recipe list` for options. |
+| `wwctl doctor [--json]` | Live Riverbed health report combining Control Plane status, Operations Advisor (`/v1/admin/diagnostics/explain`), Storage Nodes, and version compatibility. |
+| `wwctl read --feed NAME [--tail] [--limit N]` | Ad-hoc temporary Reader fetch (`--payload-only`, `--after`, `--after-event-time-ns`, `--new-only`, `--wait`). |
+| `wwctl write --writer NAME --session-epoch N ...` | Append a record using an open Writer session (`--key`, `--payload`, `--payload-file`, `--payload-stdin`, `--metadata`). |
 
-```text
+#### Interactive Shell Shortcuts
 
-whitewater> SHOW DOMAINS;
+Inside the `wwctl` REPL, enter multi-line WCL ending in `;` (with `--` comments supported), or use backslash shortcuts:
 
-whitewater> CREATE DOMAIN orders;
+| Shortcut | Action |
+|---|---|
+| `\d [kind]` | Instant `SHOW`: `domains`, `feeds`, `stores`, `pipes`, `subs`, `readers`, `writers`, `indexes`, `policies`, `holds`, `schemas`, `nodes`, `roles`, `grants`, `keys`, `links`, `distributaries`, `audit`, `compat`. |
+| `\desc KIND NAME` | Shorthand for `DESCRIBE <KIND> <NAME>;`. |
+| `\retention [target] [args...]` | No args: `SHOW HISTORY POLICIES;`. One arg: `DESCRIBE` target. With args (e.g. `\retention orders.events 1w 50GiB tier=30m` or `\retention orders.events drop`): sets or drops the History Policy automatically choosing `FEED` vs `DOMAIN`. |
+| `\check <WCL>` | Validate syntax locally before executing. |
+| `\cheat [topic]` | Print inline syntax reference. |
+| `\doctor` | Run the live Riverbed health & Operations Advisor check. |
+| `\table` / `\json` | Toggle ASCII table formatting or full JSON output. |
+| `\g` / `\clear` / `\help` / `\quit` | Execute buffered statement, clear buffer, show help, exit. |
 
-whitewater> \\help
+---
 
-```
+## Lexical & Grammar Primitives
 
+| Primitive | Format & Rules | Examples |
+|---|---|---|
+| **Keywords** | Case-insensitive (`CREATE`, `create`, `Create` are identical). Uppercase is conventional. | `CREATE FEED`, `SET HISTORY POLICY` |
+| **Statements** | Separated by `;` outside single quotes. Trailing `;` is optional on the final statement in `/v1/admin/wcl`, required in interactive `wwctl` (or use `\g`). | `SHOW DOMAINS; SHOW FEEDS;` |
+| **Line comments** | `--` outside single quotes ignores the remainder of the line. `--` inside `'...'` is preserved verbatim. | `-- 1-week retention` |
+| **Quoted strings** | Single-quoted `'...'`. Escape a literal single quote by doubling it (`''`). | `'case ''42'' -- hold'` |
+| **Dotted names** | Lowercase dotted segments matching `^[a-z][a-z0-9]*(\.[a-z][a-z0-9]*)*$`, max 512 bytes. A Domain name is the prefix; resources inside a Domain use `<domain>.<name>`. | `orders`, `orders.events`, `crm.customers` |
+| **Durations** | Positive integer + unit: `ms`, `s`, `m`, `h`, `d`, `w` (`1w` = `7d`). Zero or overflow refuses. | `500ms`, `30s`, `5m`, `2h`, `14d`, `1w` |
+| **Byte sizes** | Positive unsigned integer (raw bytes) or integer + IEC/SI suffix (case-insensitive): `B`, `KB`, `KiB`, `MB`, `MiB`, `GB`, `GiB`, `TB`, `TiB`. | `65536`, `256KiB`, `512MiB`, `50GiB`, `1TB` |
+| **Field specs** | `KEY`, `METADATA '<name>'`, or `JSON '<dot.path>'` — shared by Indexes, Feed-sourced StateStores, and Pipes. | `KEY`, `METADATA 'region'`, `JSON 'customer.id'` |
+| **Start positions** | `BEGINNING`, `NOW`, `TIMESTAMP <signed-epoch-ns>`, or `CURSOR '<opaque-token>'`. | `START AT BEGINNING`, `START AT TIMESTAMP 1735689600000000000` |
+| **StateStore keyword** | `STATESTORE` and `STATE-STORE` are interchangeable everywhere; `CREATE STATESTORE` is an alias for `DEFINE STATESTORE`; `SHOW STATE-STORES` aliases `SHOW STATESTORES`. | `CREATE STATESTORE ...`, `DEFINE STATESTORE ...` |
 
+---
 
-One-shot and file execution:
+## Domains, Feeds & Cryptographic Erasure
 
+### `CREATE DOMAIN`
 
-
-```bash
-
-wwctl --execute "SHOW DOMAINS;"
-
-wwctl --file setup.wcl
-
-
-
-wwctl --endpoint http://localhost:7072 \
-
-  --execute "DESCRIBE FEED orders.created;"
-
-```
-
-
-
-`WHITEWATER_ENDPOINT` changes the default endpoint. The host default is `http://127.0.0.1:7071`.
-
-
-
-The Docker image also contains `wwctl`:
-
-
-
-```bash
-
-docker exec <node-container> \
-
-  wwctl --endpoint http://127.0.0.1:7070 \
-
-  --api-key 'whitewater-local-development-admin-key' \
-
-  --execute "SHOW FEEDS;"
-
-```
-
-
-
-## Names
-
-
-
-Domains, Feeds, Writers, Readers, and Roles use lowercase dotted names:
-
-
-
-```regex
-
-^[a-z][a-z0-9]*(\.[a-z][a-z0-9]*)*$
-
-```
-
-
-
-Maximum encoded length is 512 bytes.
-
-
-
-A Feed must belong to an existing Domain. The longest matching Domain prefix owns the Feed.
-
-
+Creates an administrative namespace that owns Feeds, StateStores, Readers, Subscriptions, Pipes, Indexes, default History Policies, and default Record Schemas. (`CREATE SPACE` is retained as a compatibility alias.)
 
 ```sql
-
-CREATE DOMAIN commerce;
-
-CREATE DOMAIN commerce.orders;
-
-CREATE FEED commerce.orders.created;
-
-```
-
-
-
-`commerce.orders.created` belongs to `commerce.orders`.
-
-
-
-## Create resources
-
-
-
-### Domain
-
-
-
-```sql
-
 CREATE DOMAIN orders;
-
+CREATE SPACE legacy; -- compatibility alias for CREATE DOMAIN
 ```
 
+- **Defaults & rules**: Domain names must be unique active dotted names. Creating a Domain does not create any Feeds.
+- **Failure modes**: Refuses if an active Domain/Space with the same name already exists or if the name violates dotted-name rules.
 
+### `CREATE FEED`
 
-`CREATE SPACE`, `SHOW SPACES`, `DESCRIBE SPACE`, `RENAME SPACE`, and `DROP SPACE` remain compatibility aliases for the same Domain. They do not create a second namespace or change existing Feed IDs, request IDs, or stored Cursors. New scripts should use `DOMAIN`/`DOMAINS`.
-
-
-
-### Feed
-
-
+Creates an immutable, key-ordered temporal event stream inside an existing Domain. Feed creation **never** asks for partition counts or physical placement — Whitewater manages internal RF3 Active Ranges automatically.
 
 ```sql
-
-CREATE FEED orders.created;
-
+CREATE FEED orders.events;
+CREATE FEED orders.pii ENCRYPTED;
 ```
 
+- **`ENCRYPTED`**: Mints a per-Feed Data Encryption Key (DEK) deterministically replicated across Control Plane nodes. Sealed segments encrypt with `XChaCha20-Poly1305` using a deterministic `BLAKE3(dek || feed || range || generation || segment)` nonce so manifest digests bind ciphertext identically across RF3 replicas and object-store uploads deduplicate cleanly. Plaintext local cache is bounded to 4 spans.
+- **Domain subscriptions**: Creating a Feed inside a Domain automatically attaches it (in the same catalog commit) to any existing Domain-wide Subscriptions (`FROM DOMAIN <domain>`) starting at its first retained record.
+- **Failure modes**: Refuses if the owning Domain does not exist, if an active Feed already holds that name, or if an unknown flag follows the name.
 
+### `ERASE FEED`
 
-A Feed receives an immutable FeedId and FeedId-based storage location.
-
-
-
-### Writer
-
-
+Performs irreversible **cryptographic erasure** of a Feed.
 
 ```sql
-
-CREATE WRITER checkout
-
-  TO orders.created;
-
+ERASE FEED orders.pii;
 ```
 
+- **Enforcement**: Destroys the Feed's DEK in the replicated catalog so all local and tiered ciphertext becomes permanently unreadable, and triggers the background retention sweep on every storage Node to purge local range directories and remote tiered objects.
+- **Read behavior after erasure**: Any read against an erased Feed fails closed with a non-retryable `FeedErased` error (never reported as corruption).
+- **Failure modes**: Refuses if the Feed has an active **Legal Hold** (`SET LEGAL HOLD ON FEED ...`), if the Feed is targeted by an active Distributary, or if the Feed does not exist.
 
+---
 
-Writer identity remains attached to FeedId across Feed rename.
+## History Policy & Automatic Retention
 
+A **History Policy** controls three independent lifecycle dimensions for sealed Feed segments:
 
+1. **`TIER AFTER <dur>`** — hot-local duration before a sealed segment becomes eligible to offload to configured object storage.
+2. **`EXPIRE AFTER <dur>`** — time-based retention bound; sealed history older than this duration is deleted automatically.
+3. **`MAX RETAINED BYTES <size>`** — per-range retained-history byte ceiling; oldest sealed spans are deleted first until survivors fit within the budget.
 
-### Reader
-
-
+### Syntax
 
 ```sql
+-- Domain default: every Feed in `orders` inherits 30m hot local + 1 week retention
+SET HISTORY POLICY ON DOMAIN orders TIER AFTER 30m EXPIRE AFTER 1w;
 
-CREATE READER audit
+-- Feed override: inherits TIER AFTER 30m from Domain, overrides expiry and adds size cap
+SET HISTORY POLICY ON FEED orders.events EXPIRE AFTER 14d MAX RETAINED BYTES 50GiB;
 
-  FROM orders.created
-
-  START AT BEGINNING;
-
-```
-
-
-
-Start at current time:
-
-
-
-```sql
-
-CREATE READER analytics
-
-  FROM orders.created
-
-  START AT NOW;
-
-```
-
-
-
-Start from an opaque Cursor:
-
-
-
-```sql
-
-CREATE READER recovery
-
-  FROM orders.created
-
-  START AT CURSOR 'AbGTj_j2...';
-
-```
-
-
-
-Every Reader has independent durable prototype progress.
-
-
-
-### Subscription declaration
-
-
-
-```sql
-
-CREATE SUBSCRIPTION orders.billing
-
-  FROM orders.created
-
-  START AT BEGINNING;
-
-```
-
-
-
-The start position is `BEGINNING`, `NOW`, `TIMESTAMP <ns>` on the ingest clock, or `CURSOR '<value>'`. A timestamp or explicit Cursor start resolves internally to per-Range positions when the first member joins — a timestamp start delivers the first record accepted at-or-after the threshold, and a Cursor start resumes after the last record at-or-before it in merged order, the same skip a Reader `after` read applies. Unknown or foreign-Feed Cursors fail closed:
-
-```sql
-CREATE SUBSCRIPTION orders.timeshifted
-  FROM orders.created
-  START AT TIMESTAMP 1735689600000000000;
-
-CREATE SUBSCRIPTION orders.replaying
-  FROM orders.created
-  START AT CURSOR 'AbGTj_j2...';
-```
-
-A Subscription is owned by the Domain of its name; its source Feed may live in another Domain — cross-Domain consumption reads immutable history while progress stays owned locally. The source can instead be the whole Domain — the Subscription's *own* Domain only — covering every current and future Feed under immutable Domain identity, with per-Feed progress tracked incrementally (no global cross-Feed order is promised):
-
-```sql
-CREATE SUBSCRIPTION orders.everything
-  FROM DOMAIN orders
-  START AT BEGINNING;
-```
-
-An optional `DELIVERY DELAY <n><ms|s|m|h|d>` tail holds delivery back until a record's ingest timestamp is at least the declared duration in the past — the standard delayed-delivery floor, with no client-side polling guesswork:
-
-```sql
-CREATE SUBSCRIPTION orders.delayed
-  FROM orders.created
-  START AT BEGINNING
-  DELIVERY DELAY 30s;
-```
-
-A not-yet-eligible record stays parked: it never advances the frontier early and cannot be overtaken within its own key order, while already-eligible records continue to deliver. Member fetches and declared Pipes honor the same delay, the member fetch response reports `next_delivery_ns` when work is parked, and a zero duration is refused.
-
-An optional `MAX DELIVERY ATTEMPTS <n> THEN QUARANTINE|SKIP` tail bounds redelivery of a stuck head. A claim's durable delivery-attempt count is its work-lease epoch — it only advances when abandoned work is genuinely reclaimed (expiry or member transfer), never on a clean acknowledge:
-
-```sql
-CREATE SUBSCRIPTION orders.payments
-  FROM orders.created
-  START AT BEGINNING
-  MAX DELIVERY ATTEMPTS 5 THEN QUARANTINE;
-```
-
-When a claim arrives at an attempt beyond the budget, the fetch commits the declared disposition against the would-be page and serves the records behind it in the same response — `THEN QUARANTINE` moves the head positions into the releasable quarantine evidence set for later SEEK/reprocessing, while `THEN SKIP` records them in the bounded `skipped` set as a final disposition. The decision commits atomically with the frontier mutation and a once-only marker on the claim, so a retried fetch replays the recorded disposition rather than draining a second page, and a stale member or expired lease is fenced. The fetch response reports the committed `exhausted` evidence (`disposition` plus the per-range positions passed over), and the admin progress view exposes the durable `skipped` set alongside `quarantined`. A zero budget is refused.
-
-Either way the Subscription remains `declared` until member delivery lands: it does not create an internal Feed, permit joining members, or establish shared Cursor progress yet — member Feeds attach in the same catalog commit that creates them (existing Feeds honor the declared start, newly discovered Feeds start at their first retained record), a Feed moved to another Domain drains its fenced membership rather than silently discarding pending work, and `DESCRIBE SUBSCRIPTION` reports per-Feed `member_feeds` states; member join itself stays refused honestly until shared delivery lands. Existing named Readers remain independent and are not silently converted into shared Subscriptions.
-
-
-
-### Pipe declaration
-
-
-
-```sql
-
-CREATE PIPE orders.enrich
-
-  FROM SUBSCRIPTION orders.billing
-
-  TO FEED orders.enriched;
-
-```
-
-
-
-A Pipe declares a managed consume-process-append binding: the named Subscription's durable frontier drives the input, and every delivered record flows through the declared operation into the declared output. Two operations exist:
-
-- `TO FEED` - `forward`: copy each record to the output Feed unchanged.
-- `TO FEED ... ENRICH` - point-lookup enrichment (below).
-- `TO STATESTORE` - `window`: accumulate each record into the rolling event-time windows of a managed StateStore view — every pane row aggregates an exact trailing `(pane_end - window_ns, pane_end]` interval — grouped by a projection:
-
-```sql
-CREATE PIPE orders.minute_totals
-  FROM SUBSCRIPTION orders.billing
-  TO STATESTORE orders.minute_totals
-  WINDOW 5m BY JSON 'customer' SUM JSON 'amount';
-```
-
-- `TO FEED ... ENRICH STATESTORE <store> [STRICT] [NAMED '<key>'] BY <spec> [MISS DROP]` - `enrich`: resolve one StateStore row per record by the projected key and copy its payload into the output record's Metadata (`enrich.payload`, plus `enrich.matched` = `"true"`/`"false"` and `enrich.seq` = the serving replica's applied journal sequence as versioned evidence). `NAMED '<key>'` resolves through one of the store's declared secondary named keys (the same `by_named` postings contract public row reads use) instead of the primary key. Misses and unprojectable keys forward with `enrich.matched = false` by default; `MISS DROP` consumes a miss without emitting, and `MISS QUARANTINE <feed>` routes the miss to a declared quarantine Feed (any Domain, distinct from input and output) stamped `enrich.quarantine = true` — either way the frontier still commits inside the same effect, so a miss is an acknowledged, replay-identical decision rather than a lost record. An unreachable store makes the drive retry rather than journal a fake miss. The resolution is journaled inside the effect's `Declare`, so applied outputs never re-resolve and concurrent drives converge on whichever `Declare` committed first. Without `STRICT` (the default `Latest`) a reachable replica's applied state answers; `STRICT` requires the replica to have applied through its committed frontier — lagging replicas are skipped and a fully lagging store makes the drive retry rather than journal a stale row.
-
-```sql
-CREATE PIPE orders.customer_enrich
-  FROM SUBSCRIPTION orders.billing
-  TO FEED orders.enriched
-  ENRICH STATESTORE orders.profiles STRICT NAMED 'email' BY JSON 'customer'
-  MISS QUARANTINE orders.unenriched;
-```
-
-The window clause takes a duration (`<n>ms|s|m|h|d`), an optional clock policy (`EVENT` or `INGEST`, defaulting to `EVENT` - `event_time_ns` vs `ingest_time_ns`), an optional `MAX_LATE <dur>` lateness bound (event clock only - a record arriving more than that far behind its own `event_time_ns` quarantines into a countable per-group `late` row under sentinel pane `-1` rather than revising a closed pane or vanishing), an alternative `WATERMARK <dur> [GRACE <dur>]` lateness model (event clock only - the pipe commits a durable, monotone event-time horizon `max(event_time) - WATERMARK` into a reserved store row inside the same effect as the pane writes, so every replica and every driver replans closes identically; a pane closes once the horizon passes its end, a late event landing in an already-closed member window *revises* it while `horizon <= pane_end + GRACE` - the re-emit publishes an explicit `revision` count instead of silently deduping - while still contributing to its later member windows, and only an event whose every member window the horizon passed by more than GRACE quarantines into the same countable `late` row; `GRACE` absent means only a horizon exactly at the edge still revises; `WATERMARK` and `MAX_LATE` are mutually exclusive and `GRACE` requires `WATERMARK`), an optional `EXPIRE <dur>` retention bound (a pane row or emitted-revision marker deletes once `pane_end + EXPIRE` is behind the ingest/wall clock, emitted or not - it must exceed `MAX_LATE` or `GRACE` when declared alongside so a pane provably closes, and its revision memory provably outlives the revision bound, before it may expire), an optional `LIMIT KEYS <n>` active-Key bound (1-512; the fetch-time scan must enumerate the store's `key` posting exactly, and a truncated scan provably means more than `n` Keys, so it admits nothing - refused records accumulate one shared `__keycap__` sentinel row under pane `-1` keeping the rejected-input count enumerable without per-Key state growth; `0` is refused at declaration), an optional `LIMIT BYTES <n>` pane-state byte bound (1-262144, i.e. at most 256 KiB; accounted bytes per pane row are `4 + group_len + 8 + 26` - the row key plus its 26-byte v2 accumulator (the versioned encoding leaves headroom for future codecs; legacy 24-byte v1 rows still decode), enumerable through the `key` posting - so an in-budget store always fits inside the 8192-row scan; records merging into an existing (group, pane) row never grow the budget, while a record needing new member rows that would exceed the bound refuses whole — partial membership would silently under-aggregate windows — accumulating one shared `__bytecap__` sentinel row under pane `-1`; a saturated scan fails the drive closed for retry rather than guessing capacity; `0` is refused at declaration, and `LIMIT KEYS`/`LIMIT BYTES` compose in either order), `BY <spec>` for the grouping projection, an aggregation of `COUNT`, `SUM <spec>`, or `AVG <spec>`, and an optional `EMIT TO FEED <feed>` tail (requires `MAX_LATE` or `WATERMARK` - without a lateness bound no pane ever provably closes) that publishes one JSON result record per closed pane - `{group, pane, pane_start_ns, pane_end_ns, window_start_ns, window_end_ns, count, sum, average, store_seq, revision}` (pane fields are the row's identity and close coordinates; the window fields carry the aggregated `(pane_end - window_ns, pane_end]` interval) (`store_seq` is the StateStore journal's applied sequence the pane was read against — the versioned evidence for the result; `revision` is `1` for the first publish and `n+1` when a late event revises an already-emitted pane, derived from a durable `emitted` marker row that survives the pane-row delete so a retried re-emit can never silently dedupe onto the first publish) - to a declared Feed and deletes the pane row atomically with the emission); specs use the same `KEY`, `METADATA 'name'`, `JSON 'path'` vocabulary as Index fields. The target StateStore must declare non-unique named keys `key` and `pane`, which is what makes pane rows enumerable by group or pane index without knowing composite row keys. Window state advances exactly once per committed input inside the effect's atomic boundary; the committed watermark horizon, each emission's revision marker, and the pane close/expiry set all journal inside the same Declare, so a replayed drive restates the identical mutation rather than re-scanning live input.
-
-A Pipe belongs to the Domain of its name, and its input Subscription must belong to that same Domain — the Subscription is the Pipe's own durable frontier. Every other endpoint may live in another Domain: forward/enrich output Feeds, the enrich lookup StateStore and quarantine Feed, the window pane StateStore, and the emission Feed can all cross Domain boundaries. `forward` Pipes may not write back to their own input Feed (identity-checked by FeedId, so the rule holds across Domains). The consumed Subscription and the output Feed cannot be dropped while the Pipe is active; drop the Pipe first.
-
-Each Node runs a Pipe supervisor loop (`WHITEWATER_PIPE_DRIVE_INTERVAL_MS`, default 1000ms, minimum 100ms) that drives every active Pipe whose consumed Subscription's progress owner is that Node; ownership moves simply move the drive to the new owner. The internal `POST /internal/pipe/drive` route runs one bounded consume-declare-apply cycle on the progress owner for explicit drives and diagnostics.
-
-A cycle fetches a page after the committed frontier, commits a `Declare` carrying the frontier evidence and per-record deterministic writer identities, appends outputs through the normal owner-routed append path, commits the consumed frontier, then marks the effect `Applied`. Drivers do not hold a member work lease; concurrent drives over the same frontier produce identical journal mutations, and a stale frontier loses the compare-and-set when committing progress. When no member has ever joined the consumed Subscription, the driver bootstraps the declared-start frontier itself under a deterministic request identity.
-
-Two Pipes consuming the same Subscription share its frontier and split deliveries like cooperating members of one consumer group; declare one Subscription per Pipe for independent fan-out.
-
-
-
-```sql
-
-DROP PIPE orders.enrich;
-
-Pause a Pipe without losing its declaration, then resume it:
-
-```wcl
-PAUSE PIPE orders.enrich;
-RESUME PIPE orders.enrich;
-```
-
-`PAUSE` is cooperative between drives: an in-flight effect finishes, the
-consumed frontier stays put, and every later drive skips the Pipe until
-`RESUME`. Both are idempotent.
-
-Move a Pipe's compute lease to another storage-eligible Node:
-
-```wcl
-MOVE PIPE COMPUTE orders.enrich TO NODE storage-3;
-```
-
-Every Pipe carries an epoch-fenced *compute lease* naming the single Node
-authorized to drive it. `DEFINE PIPE` seeds the lease co-located with the
-input Subscription's progress owner; `MOVE PIPE COMPUTE` migrates it
-independently — the Subscription's progress placement is untouched.
-The lease carries no replica state, so a move is a single catalog
-compare-and-set that bumps `compute_epoch`: the previous owner starts no
-new drives, and an in-flight drive finishing late converges on the same
-deterministic Declare journal. `SHOW PIPES` reports `compute_owner` and
-`compute_epoch`; `DRAIN STORAGE NODE` plans a lease move for every Pipe
-whose lease sits on the draining Node, and a dropped Pipe's lease retires
-with it.
-
-```
-
-
-
-### Distributary
-
-A Distributary is the built-in cross-Riverbed copy mechanism: a managed
-pull of one remote Feed into one local Feed, named for a branch that
-carries water out of the main river to another. Declare the remote
-route once, then bind remote Feeds to local targets:
-
-```wcl
-CREATE RIVERBED LINK upstream
-  AT 'https://dr-1:9392,https://dr-2:9392'
-  WITH KEY ENV WHITEWATER_DR_KEY;
-
-CREATE DISTRIBUTARY mirror.orders FROM LINK upstream
-  FEED orders.events INTO mirror.orders_copy;
-```
-
-A Riverbed Link names up to eight remote endpoints plus the environment
-variable each Node reads for the remote credential — the replicated
-catalog stores the variable name, never key material. A Distributary
-preserves each record's Key, `event_time_ns`, and Metadata while
-minting new local Cursors; the destination's history is its own, so a
-promoted copy is a real Feed, not a tombstone reference.
-
-Durable progress lives on the remote as a named Reader frontier derived
-from the Distributary's id: the owner Node's driver opens a remote
-Reader session, copies a bounded page, and acknowledges the delivered
-cursor only after every append lands. A crash between append and ack
-makes the remote redeliver; each record's append rides a request id
-derived from `(distributary_id, source_cursor)`, so the destination
-dedups the replay — copy semantics are effectively-once, never
-at-most-once. Feed-derived StateStores on the destination simply
-re-derive from the copied Feed.
-
-A Distributary can also ship a *manual* StateStore — the store
-whose only history is its replicated mutation journal, with no
-Feed to re-derive from:
-
-```wcl
-CREATE DISTRIBUTARY mirror.profiles FROM LINK upstream
-  STATE-STORE profiles.prod INTO mirror.profiles_copy;
-```
-
-The local target must be a manual StateStore the operator
-declared first (Feed-derived targets refuse — they already
-re-derive). The driver pages the source's committed journal via
-`POST /v1/state-stores/journal-entries` (read scope on the remote
-credential), then replays each mutation in sequence order through
-`POST /v1/state-stores/replay` — `put_row`, `delete_row`,
-`clear_all`, and the Pipe-internal `accumulate_rows` all ship
-verbatim, since the journaled op is self-describing. The
-destination mutation id derives from `(distributary_id, source
-sequence)`, so a crash mid-page reships into the journal's normal
-idempotency dedup — the same effectively-once discipline as the
-Feed path. Durable progress is `shipped_seq` on the Distributary
-row itself, advanced by the lease owner through a lease-fenced
-catalog command after the page commits; it survives moves and
-owner crashes as authoritative resume progress, the counterpart
-of the remote named-Reader frontier a Feed copy leaves on the
-source. `SHOW DISTRIBUTARIES` reports `kind`, `target_store`, and
-`shipped_seq` for store copies.
-
-Each Distributary carries an epoch-fenced lease like a Pipe compute
-lease. The lease owner drives; a remote Reader session open fences the
-previous epoch, so a move can never run two drivers over the same
-frontier. `SHOW DISTRIBUTARIES` reports `lease_owner` and `lease_epoch`;
-`MOVE DISTRIBUTARY LEASE` fails the copy over to another storage-eligible
-Node, and `DRAIN STORAGE NODE` plans the move automatically:
-
-The lease owner also publishes a drive report on every state transition
-(and once a minute while quiet), so `SHOW DISTRIBUTARIES` answers "is
-the copy flowing and if not, why" without Node logs: `run_state`
-(`starting`/`copying`/`caught_up`/`stalled`), `copied_records` under
-the current lease epoch, `last_copied_at_ns`, the bounded `last_error`
-with `last_error_at_ns`, and `reported_at_ns`/`status_stale` so an old
-owner's report reads as history, not live evidence, after a move.
-`lag_records` is the numeric gap: committed source units the
-destination has not yet confirmed — unacknowledged Feed records on the
-remote named Reader (resolved through `POST /v1/readers/frontier` on
-the source) or unshipped journal sequences for a StateStore copy.
-Probes run on report ticks only, so a lag change never churns the
-catalog by itself; a failed probe keeps the last figure rather than
-guessing zero and reports `lag_probe_error` with the refusal, so a
-stalled read stays diagnosable instead of masquerading as zero lag. The report commits through the same epoch fence as the
-lease: only the committed owner at the committed epoch may publish, so
-a raced move can never let a previous owner overwrite live status.
-
-```wcl
-SHOW DISTRIBUTARIES;
-MOVE DISTRIBUTARY LEASE mirror.orders TO NODE storage-2;
-DROP DISTRIBUTARY mirror.orders;
-DROP LINK upstream;
-```
-
-The drive loop runs on every Node (`WHITEWATER_DISTRIBUTARY_DRIVE_INTERVAL_MS`,
-default 1000ms, minimum 100ms) and acts only on locally-held leases; it
-needs `WHITEWATER_ADMIN_API_KEY` for local appends, matching the drain
-supervisor's credential. A Link cannot drop while Distributaries use it,
-and a target Feed or StateStore cannot drop or erase under an active
-Distributary.
-On owner loss the Control Plane leader's lease recovery supervisor
-(`ComputeLeaseRecoverySupervisor`, shared with Pipe compute leases)
-probes the owner through `/health`; after a sustained failure streak it
-CASes the lease — epoch bump included — onto the first storage-eligible
-survivor, so the copy resumes without an operator `MOVE`. `MOVE` remains
-available for deliberate failover and drain planning.
-
-
-### Role
-
-
-
-```sql
-
-CREATE ROLE orderanalytics;
-
-```
-
-
-
-## Namespace permissions
-
-
-
-```sql
-
-GRANT READ
-
-  ON NAMESPACE orders.*
-
-  TO ROLE orderanalytics;
-
-```
-
-
-
-Multiple actions:
-
-
-
-```sql
-
-GRANT READ, WRITE
-
-  ON NAMESPACE orders.*
-
-  TO ROLE orderapplication;
-
-```
-
-
-
-The root pattern `*` grants an action across every namespace. It is
-
-what binds a Role to Riverbed-wide administration:
-
-
-
-```sql
-
-GRANT MANAGE
-
-  ON NAMESPACE *
-
-  TO ROLE platformops;
-
-```
-
-
-
-
-
-Available v0 actions:
-
-
-
-```text
-
-READ
-
-WRITE
-
-MANAGE
-
-```
-
-
-
-Namespace `orders.*` matches descendants such as `orders.created` and `orders.eu.created`. An exact namespace without `.*` matches only the exact Feed name.
-
-
-
-WCL v0 uses default deny and allow grants. Grants bound to issued
-API-key identities enforce on the Feed-named and resource-named
-data-plane endpoints: `GET /v1/feeds/records`,
-`GET /v1/feeds/records/search`, `GET /v1/feeds/records/lookup`,
-`POST /v1/readers/temporary/fetch`, and the Reader session endpoints
-(`/v1/readers/open`, `/v1/readers/fetch`, `/v1/readers/ack`,
-`/v1/readers/close`) require `read` on the accessed Feed;
-`POST /v1/feeds/append` and the Writer session endpoints
-(`/v1/writers/append`, `/v1/writers/append-batch`) require `write` on
-the target Feed; `manage` implies both. A Writer or Reader declared in
-a foreign Domain still authorizes against its Feed's namespace, never
-its own name. The configured bootstrap key and `manage`-on-`*`
-identities pass every scope. Subscription member endpoints
-(`/v1/subscriptions/members/*` plus `GET
-/v1/subscriptions/members/state`) require `read` on the
-Subscription's source: a Feed-sourced Subscription checks its Feed's
-namespace, while a Domain-sourced one needs a spanning grant (`*` or
-`{domain}.*`) — an exact-name grant never covers a Domain's member
-Feeds; `POST /v1/subscriptions/seek` needs `manage` on the source.
-StateStore reads (`/v1/state-stores/lookup`, `/get-by`, `/iterate`)
-need `read` and mutations (`/mutate`, `/clear`, `/sync`, `/rebuild`)
-need `write` on the store's own name; `POST /v1/indexes/query` needs
-`read` on the Index's name. WCL and typed commands scope per
-command: declaration and lifecycle (`CREATE FEED`, `DEFINE
-STATESTORE`, `DEFINE INDEX`, `CREATE WRITER`/`READER`/`SUBSCRIPTION`/
-`PIPE`, `RENAME`, `DROP`, `REBUILD INDEX`, `SEEK`) need `manage`
-spanning the resource's Domain plus `manage` on each referenced
-source's Domain; `DESCRIBE` needs `read` on the resource's Domain and
-`SHOW`/`EXPLAIN ACCESS` need `read` on `*`. RBAC, `CREATE DOMAIN`,
-session, placement, movement, and Node commands stay Riverbed-wide.
-
-`DENY` reuses the `GRANT` grammar to fence an action instead of
-permitting it:
-
-```sql
-
-DENY READ
-
-  ON NAMESPACE orders.events
-
-  TO ROLE orderanalytics;
-
-```
-
-A covering deny wins over every covering allow, `manage`-implied
-coverage, and Riverbed-admin issued identities — the configured
-bootstrap key is the only break-glass credential. A `DENY` containing
-`manage` fences read, write, and manage on the namespace. Allow and
-deny rows coexist on the same `(Role, namespace, actions)` triple so
-an exception can be fenced under a broad grant; `SHOW GRANTS` and
-`EXPLAIN ACCESS` expose the effect (`matched_denies` lists covering
-denies).
-
-`REVOKE` subtracts the listed actions from a Role's grant rows on an
-exact namespace — a row that empties is dropped:
-
-```sql
-
-REVOKE READ, WRITE
-
-  ON NAMESPACE orders.events
-
-  FROM ROLE orderanalytics;
-
-```
-
-`REVOKE DENY` removes actions from deny rows the same way, so an
-exception fenced earlier can be lifted without rebuilding the Role.
-Revoking an action no row contains, an unknown Role, or a namespace
-with no grants fails closed.
-
-
-
-## Explain access
-
-
-
-```sql
-
-EXPLAIN ACCESS
-
-  FOR ROLE orderanalytics
-
-  ACTION READ
-
-  ON FEED orders.created;
-
-```
-
-
-
-Example result data:
-
-
-
-```json
-
-{
-
-  "allowed": true,
-
-  "role": "orderanalytics",
-
-  "action": "read",
-
-  "feed": "orders.created",
-
-  "matched_grants": [],
-
-  "default": "deny"
-
-}
-
-```
-
-
-
-This currently explains catalog grants; it does not authenticate the caller.
-
-
-
-## Show resources
-
-
-
-```sql
-
-SHOW DOMAINS;
-
-SHOW FEEDS;
-
-SHOW WRITERS;
-
-SHOW READERS;
-
-SHOW SUBSCRIPTIONS;
-
-SHOW ROLES;
-
-SHOW GRANTS;
-
-SHOW API KEYS;
-
-SHOW INDEXES;
-
-SHOW STATESTORES;
-
-SHOW HISTORY POLICIES;
-
-SHOW SCHEMAS;
-
-```
-
-
-
-Dropped resources are excluded from `SHOW` results.
-
-
-
-## History Policy
-
-
-
-A History Policy declares how long a sealed segment stays hot-local,
-
-when retained history expires entirely, and an optional per-range
-
-retained byte ceiling. Every field inherits independently: a Domain's
-
-policy is the default for every Feed it owns, and a Feed override
-
-supplies only the fields it names.
-
-
-
-```sql
-
-SET HISTORY POLICY ON DOMAIN orders TIER AFTER 30m EXPIRE AFTER 7d;
-
-SET HISTORY POLICY ON FEED orders.events EXPIRE AFTER 14d;
-
+-- Remove Feed override so it reverts to Domain inheritance
 DROP HISTORY POLICY ON FEED orders.events;
 
+-- Inspect all declared policies (and resolved effective_history_policy via DESCRIBE)
 SHOW HISTORY POLICIES;
-
+DESCRIBE FEED orders.events;
 ```
 
+### Inheritance & Safe Defaults
 
+- Every dimension inherits **independently**: a Feed policy overrides only the fields it explicitly specifies and inherits any omitted fields from its owning Domain.
+- **Safe default (absent everywhere)**: sealed segments are eligible to tier immediately and **history never expires**. Data is never deleted automatically unless an operator explicitly configures `EXPIRE AFTER` or `MAX RETAINED BYTES`.
+- At least one clause (`TIER AFTER`, `EXPIRE AFTER`, or `MAX RETAINED BYTES`) must be provided; all durations and byte sizes must be positive. Use `DROP HISTORY POLICY` to revert to inheritance.
+- Renaming a Domain or Feed preserves its History Policy (keyed on immutable UUID); dropping cascades it.
 
-`DESCRIBE DOMAIN|FEED` reports the declared override plus the resolved
+### Automatic Node-Side Enforcement
 
-`effective_history_policy`. `TIER AFTER` gates when a sealed segment
+Every storage Node runs a **retention sweep on every background tick** — whether or not an object store is configured — across both live in-memory Active Range stores and unopened range directories:
 
-becomes eligible to tier; `EXPIRE AFTER` and `MAX RETAINED BYTES` are
+1. **Contiguous-prefix, segment-granular deletion**: Only *sealed* segments are eligible; the active open segment never partially expires. Deletion always advances as one contiguous prefix from the oldest sealed segment forward so middle holes never appear.
+2. **Replica-identical expiry decisions**: Time expiry compares `manifest.last_ingest_time_ns + expire_after_ns < now` (keyed on the segment's newest record ingest timestamp), so all RF3 replicas evaluate the exact same segments without cross-Node coordination.
+   - *Practical implication*: Because a segment expires only after it has sealed **and** its newest record passes `EXPIRE AFTER`, records can live slightly past the declared bound (segment fill time + up to one sweep tick).
+3. **Crash-safe deletion order**:
+   1. Write self-proving tombstone markers (`segment-retention-<seg>.json`) carrying the reason (`Expired` or `Budget`).
+   2. Advance and persist the durable `retained_from_position` floor.
+   3. Delete local segment/checkpoint/tier-marker files and any tiered remote objects (missing files are ignored so retries are idempotent).
+   4. Recovery tolerates missing leading segments **only** when a valid tombstone marker proves intentional deletion — real corruption still fails closed.
+4. **Read behavior after expiry**:
+   - Reads resuming at a Cursor or position strictly below `retained_from_position` fail closed with a non-retryable `RetentionExpired` error reporting the new floor.
+   - Open-ended reads (`Beginning`) clamp cleanly to `retained_from_position`.
+   - Rebuilding a Secondary Index whose source history has aged past retention fails closed with an explicit error.
+5. **Legal Hold protection**: Any Feed under an active Legal Hold is skipped completely by both time expiry and byte-budget trimming.
 
-declared and durable now while their deletion mechanics land with the
+---
 
-retention workstream. Renames keep the policy, drops cascade it, and
+## Legal Holds
 
-empty or all-absent policies refuse — use `DROP` to revert to
-
-inheritance.
-
-
-
-## Record schema metadata
-
-
-
-A Feed may declare the schema record keys and payloads carry — the
-
-format applications write and readers decode. Storage stays
-
-schema-neutral bytes; the declaration is catalog metadata tooling and
-
-SDKs read to resolve formats without re-declaring types. A Domain
-
-declaration is the inherited default; a Feed override supplies only
-
-the sides it names (`KEY` and `VALUE` inherit independently):
-
-
+A **Legal Hold** freezes all physical destruction of a Feed's retained history for compliance, audit, or litigation preservation.
 
 ```sql
+SET LEGAL HOLD ON FEED orders.events REASON 'litigation-2026-case-42';
+SET LEGAL HOLD ON FEED orders.audit;
+SHOW LEGAL HOLDS;
+DESCRIBE FEED orders.events;
+DROP LEGAL HOLD ON FEED orders.events;
+```
 
+- **Enforcement**: While a Legal Hold is active on a Feed, Whitewater blocks:
+  - time-based retention (`EXPIRE AFTER`)
+  - size-based retention (`MAX RETAINED BYTES`)
+  - `DROP FEED`
+  - `ERASE FEED`
+- **Reason**: `REASON '<text>'` is optional; if supplied it must be non-empty. Setting a Legal Hold on a Feed that already has one updates the reason idempotently.
+- **Visibility**: `SHOW LEGAL HOLDS` lists every active hold; `DESCRIBE FEED` embeds the active hold state. Once dropped with `DROP LEGAL HOLD ON FEED <name>`, the next retention sweep resumes normal expiry.
+
+---
+
+## Record Schemas
+
+Record schemas attach typed key and value format metadata to a Domain or Feed without coupling storage (storage remains schema-neutral bytes). SDKs and tooling read `effective_schema` to decode records and enforce compatibility.
+
+```sql
 SET SCHEMA ON DOMAIN orders VALUE JSON SUBJECT 'order-v1';
 
-SET SCHEMA ON FEED orders.events KEY TEXT VALUE PROTOBUF
+SET SCHEMA ON FEED orders.events
+  KEY TEXT
+  VALUE PROTOBUF SUBJECT 'com.acme.Order' DEFINITION 'syntax = "proto3"; message Order { string id = 1; }';
 
-  SUBJECT 'com.acme.Order' DEFINITION 'syntax = "proto3"; ...';
-
-SET SCHEMA ON FEED orders.events VALUE CUSTOM msgpack;
+SET SCHEMA ON FEED orders.binary VALUE CUSTOM msgpack;
 
 DROP SCHEMA ON FEED orders.events;
-
 SHOW SCHEMAS;
-
 ```
 
+- **Supported formats**: `JSON`, `JSONSCHEMA`, `AVRO`, `PROTOBUF`, `TEXT`, `BYTES`, or `CUSTOM <name>` (1–128 lowercase `[a-z0-9._-]`).
+- **Inheritance**: `KEY` and `VALUE` inherit independently from the owning Domain. `DESCRIBE FEED` and `SHOW FEEDS` report both declared `schema` and resolved `effective_schema` (`null` when undeclared).
+- **Failure modes**: All-absent declarations, unknown formats, or invalid `CUSTOM` names refuse. Use `DROP SCHEMA` to revert to inheritance.
 
+---
 
-Formats are `JSON`, `JSONSCHEMA`, `AVRO`, `PROTOBUF`, `TEXT`, `BYTES`,
+## StateStores
 
-or `CUSTOM <name>`. `DESCRIBE DOMAIN` reports the declared default;
+A **StateStore** is a durable, RF3-replicated, Fjall-backed key-value store queryable from any Node without client-side co-partitioning or local embedded state. Every row carries a simple primary key, payload bytes, optional user `metadata`, and built-in envelope fields (`created_at_ns`, `updated_at_ns`, `update_count`, `applied_cursor`).
 
-`DESCRIBE FEED` and `SHOW FEEDS` report both the declared `schema` and
-
-the resolved `effective_schema` (null when nothing is declared —
-
-schema-agnostic bytes). Renames keep the declaration, drops cascade
-
-it, and unknown formats or all-absent declarations refuse.
-
-
-
-## Issued API-key identities
-
-
-
-Beyond the bootstrap `WHITEWATER_ADMIN_API_KEY`, operators issue named
-
-API-key identities that persist in the replicated catalog. Only the
-
-BLAKE3-256 verifier is ever transmitted or stored — compute it from
-
-the caller-held secret and keep the plaintext out of WCL:
-
-
+Both `CREATE STATESTORE` and `DEFINE STATESTORE` (as well as `STATE-STORE`) are identical.
 
 ```sql
+-- Manual StateStore with unique and non-unique secondary named keys
+CREATE STATESTORE crm.customers KEYS email UNIQUE, region;
 
-ISSUE API KEY ops.release
+-- Feed-sourced StateStore projecting named keys from each committed record
+DEFINE STATESTORE orders.latest FROM FEED orders.events
+  KEYS customer_id = JSON 'customer.id', status = METADATA 'status', order_key = KEY UNIQUE;
 
-  ROLE platformops
-
-  DIGEST <64-digit-blake3-hex>;
-
-
-
--- optional expiry, epoch nanoseconds
-
-ISSUE API KEY ops.temporary
-
-  ROLE platformops
-
-  DIGEST <64-digit-blake3-hex>
-
-  EXPIRES AT 1735689600000000000;
-
-
-
-REVOKE API KEY ops.release;
-
-SHOW API KEYS;
-
+-- Plain StateStore (primary key lookup & iteration only)
+CREATE STATESTORE ops.flags;
 ```
 
+- **Manual vs Feed-sourced**:
+  - **Manual** (no `FROM FEED`): updated directly via `/v1/state-stores/mutate` (SDK `store.put` / `store.delete`). Secondary named keys declare only `<name> [UNIQUE]` — callers supply scalar values (`Null`, `Bool`, `I64`, `Text`, `Bytes`) on each `put`.
+  - **Feed-sourced** (`FROM FEED <feed>`): materialized from the source Feed's committed records. Named keys declare `<name> = <IndexFieldSpec> [UNIQUE]` (`KEY`, `METADATA '<name>'`, or `JSON '<path>'`).
+- **Key bounds & simplicity**: Up to 10 named secondary keys per StateStore, declared at creation time. Named keys hold strictly simple scalar values (`IndexValue`), and SDKs keep primary keys simple (`String` / `byte[]` / scalar types — not arbitrary serialized class instances) for exact deterministic byte lookups.
+- **Window Pipe StateStores**: A StateStore targeted by a rolling-window Pipe must declare non-unique named keys `key` and `pane`: `CREATE STATESTORE orders.panes KEYS key, pane;`.
 
+---
 
-Issuance is idempotent on an identical digest, Role, and expiry; a
+## Secondary Indexes
 
-conflicting re-issue while the name is Active is refused. Revoking a
+Secondary Indexes provide persisted, replicated `EQ`, `PREFIX`, and `RANGE` queries directly over committed Feed records.
 
-name tombstones it durably, and the name may be re-issued with new
-
-material for rotation. `SHOW API KEYS` reports only a verifier prefix.
-
-An issued identity authorizes Admin API requests when its bound Role
-
-holds `manage` on the root `*` namespace and the identity has not
-
-expired. Domain-scoped Roles authorize the Feed-named data-plane
-
-endpoints above when a grant's namespace pattern covers the request's
-
-Feed for the required action. The catalog is bounded at 512 issued
-
-identities.
-
-
-
-## Describe resources
-
-
+### Declaring & Rebuilding
 
 ```sql
+CREATE INDEX orders.bycustomer ON orders.events
+  FIELDS JSON 'customer.id', METADATA 'region';
 
-DESCRIBE DOMAIN orders;
+CREATE UNIQUE INDEX orders.bykey ON orders.events
+  FIELDS KEY;
 
-DESCRIBE FEED orders.created;
-
-DESCRIBE WRITER checkout;
-
-DESCRIBE READER audit;
-
-DESCRIBE SUBSCRIPTION orders.billing;
-
-DESCRIBE ROLE orderanalytics;
-
-DESCRIBE INDEX orders.by.customer;
-
+REBUILD INDEX orders.bycustomer;
+REBUILD INDEXES IN DOMAIN orders;
 ```
 
+- Up to 16 field projections per Index (`KEY`, `METADATA '<name>'`, `JSON '<path>'`).
+- Collation defaults to `binary` (bytewise UTF-8) and read consistency defaults to `eventual` unless `STRICT` is requested at query time.
+- `REBUILD INDEX` replays retained Feed history into a fresh build; it fails closed if source history was dropped or expired below retention.
 
-
-## Declare a secondary Index
-
-Secondary Indexes are declared via WCL `CREATE INDEX` or the typed
-Control Plane command surface (`POST /v1/admin/commands`), then
-inspected via `SHOW INDEXES;` and `DESCRIBE INDEX <name>;`. WCL form:
+### Querying with `GET INDEX`
 
 ```sql
-CREATE INDEX orders.by.customer ON orders.created
-    FIELDS KEY, METADATA 'tenant', JSON 'customer.id';
+GET INDEX orders.bycustomer EQ 'cust-42' LIMIT 20;
+GET INDEX orders.bycustomer EQ 'cust-42', 'eu-west' STRICT WAIT 1000;
+GET INDEX orders.bycustomer PREFIX 'cust-' MATCH '42' LIMIT 50;
+GET INDEX orders.bycustomer RANGE 100 TO 500 LIMIT 100;
 ```
 
-The typed-command equivalent is Domain-scoped, names its source Feed,
-and carries the same fields/extractors plus collation and consistency
-intent:
+- **Literals**: bare signed integers parse as `I64`; `TRUE`/`FALSE`/`NULL` map to bool/null; `B64 '<base64>'` decodes `Bytes`; `TEXT '<value>'` forces `Text` (useful for numeric strings like `TEXT '00123'`); all other tokens/strings parse as `Text`.
+- **Consistency flags**: `STRICT` requires the serving replica to have applied through the current committed frontier; `WAIT <ms>` bounds how long `STRICT` waits for catch-up before returning `409 index_behind`.
+- **Limitation**: Open-ended `MIN`/`MAX` range bounds are rejected in WCL — use the typed HTTP/SDK Index query API when one bound is unbounded.
 
-```json
-{"command": "define_index",
- "name": "orders.by.customer",
- "feed": "orders.created",
- "fields": [
-   {"kind": "metadata", "name": "tenant"},
-   {"kind": "projection", "extractor": "json.path", "version": 1,
-    "field": "customer.id"}],
- "collation": "binary",
- "consistency": "eventual"}
-```
+---
 
-`fields` take 1–16 entries of `key`, `metadata`, or versioned
-`projection` extractor specs. `collation` defaults to `binary` and
-`consistency` to `eventual`; `strict` is accepted as intent.
-
-`CREATE UNIQUE INDEX <name> ON <feed> FIELDS ...` (or `"unique": true`
-on the typed command) claims each projected value for exactly one
-primary Key. Claims arbitrate by committed order — the replicated
-conditional claim is the committed log itself: every replica replays
-the same merged committed history, so the earliest committed record
-wins identically everywhere. A later record keeps its row but never
-resolves through that Index; query rows report `conflicted: true` for
-the losing primary instead of silently hiding it. Releasing a claim
-does not retroactively promote suppressed rows (they promote when the
-row re-applies).
-
-Declared Indexes persist in the replicated catalog and snapshots. The
-stage stays `declared` until a rebuild materializes a generation:
+## Writers & Writer Sessions
 
 ```sql
-REBUILD INDEX orders.by.customer;
-REBUILD INDEXES IN DOMAIN orders;    -- SPACE is accepted as an alias
+CREATE WRITER orders.checkout TO orders.events;
+OPEN WRITER SESSION orders.checkout;
+ALLOCATE WRITER SEQUENCE orders.checkout EPOCH 1;
+REVOKE WRITER SESSION orders.checkout EPOCH 1;
 ```
 
-`REBUILD INDEX` moves the definition to `building` with a generation
-number; every Data Node then materializes that generation's postings as a
-**shadow** — derived posting ids coexist with the serving generation, so
-the previous Index state is never mutated mid-rebuild. Each Node resumes
-from its durable shadow Cursor across restarts; retained-history gaps or
-a missing source Feed refuse the pass explicitly rather than activating a
-partial Index. The first Node to consume the committed frontier commits
-`CompleteIndexBuild`, which flips `building` to `active` in one majority
-commit — readers never observe a partially-activated generation — and
-retires prior-generation postings. Concurrent completers are superseded
-idempotently. Nodes that activate before building locally keep applying
-committed history until their shadow covers the committed
-`applied_cursor`.
+- `CREATE WRITER` binds an immutable Writer identity to a Feed's `FeedId` (survives Feed renames).
+- `OPEN WRITER SESSION` increments the Writer's monotonic `session_epoch`, fencing any earlier session, and returns the Feed's initial `route_epoch` + `range_routes` for owner-direct batching.
+- `REVOKE WRITER SESSION ... EPOCH <n>` explicitly closes and fences session epoch `<n>`.
 
-Index **queries** are served by `GET INDEX` and the typed
-`POST /v1/indexes/query` endpoint — both resolve the logical Index name,
-select the `active` generation, and answer from materialized postings.
-The ingress Node serves locally when it holds the postings; under
-`STRICT` a Node still catching up to the activation frontier waits a
-bounded `WAIT` (default 500 ms, cap 2000 ms) and otherwise forwards to a
-fresher peer — or fails `index_behind` rather than serve stale data.
-Physical ranges and replica identity stay internal; the response reports
-`applied_cursor`, `target_cursor`, `behind`, and `served_by` for
-verifiable freshness.
+---
+
+## Readers & Reader Sessions
+
+Standalone **Readers** own independent durable acknowledged Cursors on a single Feed.
 
 ```sql
-GET INDEX orders.by.customer EQ 42, 'acme';
-GET INDEX orders.by.region PREFIX 'US' MATCH 'sea' LIMIT 100;
-GET INDEX orders.by.score RANGE 0 TO 500 STRICT WAIT 250;
+CREATE READER orders.audit FROM orders.events;
+CREATE READER orders.live FROM orders.events START AT NOW;
+CREATE READER orders.replay FROM orders.events START AT TIMESTAMP 1735689600000000000;
+CREATE READER orders.resume FROM orders.events START AT CURSOR 'AbGTj_j2...';
+
+OPEN READER SESSION orders.audit;              -- defaults to CAPACITY 64
+OPEN READER SESSION orders.audit CAPACITY 256; -- bounded 1..=10000
+CLOSE READER SESSION orders.audit EPOCH 2;
+
+SEEK READER orders.audit TO BEGINNING;
+SEEK READER orders.audit TO NOW;
+SEEK READER orders.audit TO TIMESTAMP 1735689600000000000;
+SEEK READER orders.audit TO CURSOR 'AbGTj_j2...';
 ```
 
-Predicates: `EQ` supplies one typed literal per declared field
-(comma-separated); `PREFIX` matches leading complete fields plus an
-optional `MATCH 'text'` prefix on the next field; `RANGE` bounds the
-first field between inclusive `lo TO hi`. Literals are `42` (i64),
-`'text'` (quoted, `''` escapes a quote), `TEXT '42'` (force a digit
-string to text), `TRUE`/`FALSE`, `NULL`, and `B64 'aGk='` for raw bytes.
-`LIMIT` defaults to 256, bounded 1..=1000; result payloads cap at 16 MiB.
-A `GET INDEX` statement is read-only and cannot be mixed with mutating
-statements in one script; `declared`/`building` Indexes refuse with
-`index_not_ready` (HTTP 409) instead of returning a misleadingly empty
-result.
+- If `START AT` is omitted, Readers default to `START AT BEGINNING`.
+- `FROM DOMAIN <domain>` is rejected for standalone Readers — use a `SUBSCRIPTION` for Domain-wide consumption.
+- `SEEK READER` resets acknowledged/delivered progress and fences any open session on that Reader.
 
-`SHOW INDEXES;` and `DESCRIBE INDEX <name>;` report `stage` (`declared`,
-`{"building":{"generation":N}}`, or `{"active":{"generation":N}}`) and
-`applied_cursor`. `RENAME INDEX` and `DROP INDEX` work on declared
-definitions.
+---
 
-## Declare a StateStore
+## Subscriptions
 
-StateStores are declared via WCL `DEFINE STATESTORE` or the typed
-command surface (`POST /v1/admin/commands` with `define_state_store`),
-then inspected via `SHOW STATESTORES;` and `DESCRIBE STATESTORE <name>;`.
-WCL form:
+A **Subscription** owns shared, durable RF3 acknowledged progress across cooperating worker Members — scaling workers up or down via deterministic per-Key work windows (`KeyToken % 256`) with zero Kafka-style stop-the-world consumer-group rebalances.
 
 ```sql
-DEFINE STATESTORE accounts.employees;
-DEFINE STATESTORE accounts.employees KEYS department, passport UNIQUE;
-DEFINE STATESTORE accounts.tagged FROM FEED accounts.events
-    KEYS passport = METADATA 'pp' UNIQUE, department = JSON 'dept';
-```
-
-`KEYS` lists up to 10 named secondary lookup keys; `UNIQUE` enforces
-one primary row per value (first-committed-wins by journal order),
-while non-unique keys map one value to many primaries. On a `FROM FEED`
-store every named key needs an `= <extractor>` projection telling replay
-how to derive its typed values — `KEY` (the record's Key), `METADATA
-'name'`, or `JSON 'dotted.path'`, the same extractor spellings `CREATE
-INDEX FIELDS` accepts. Extractors on a manual store are refused: `put`
-mutations carry named values directly.
-
-```json
-{"command": "define_state_store", "name": "accounts.tagged",
- "source": {"kind": "feed", "feed": "accounts.events"},
- "named_keys": [
-   {"name": "passport", "unique": true,
-    "extractor": {"kind": "metadata", "name": "pp"}},
-   {"name": "department", "unique": false,
-    "extractor": {"kind": "projection", "extractor": "json",
-                  "version": 1, "field": "dept"}}]}
-```
-
-Declared stores commit through the Control Plane majority, persist in
-the replicated catalog, and carry an immutable `store_id`; the store is
-owned by the Domain of its name while the source Feed may live in
-another Domain. Manual stores take journaled
-`put_row`/`delete_row`/`clear` mutations over
-`POST /v1/state-stores/*`; feed-sourced stores materialize committed
-history and refuse direct mutation. `DESCRIBE STATESTORE` reports
-`stage` (`declared` or `dropped`); `DROP STATESTORE` tombstones the
-definition so the name cannot be recreated, and `SHOW STATESTORES`
-excludes dropped definitions.
-
-Rows optionally carry record Metadata — the same writer-supplied
-key/value bytes Feed records accept. A `put_row` mutation may include
-`metadata_base64` (bounded to 64 entries, 256-byte keys, 64 KiB values)
-journaled with the mutation, so every replica applies identical content;
-a put replaces the row's metadata wholesale, and omitting it writes a
-row without metadata. Feed-sourced stores propagate the source record's
-Metadata onto their rows during replay. Every read surface —
-`/v1/state-stores/lookup`, `/get-by`, and `/iterate` — returns the row's
-`metadata_base64` alongside `created_at_ns` (decimal-string Unix
-nanoseconds when the row was created), `updated_at_ns` (decimal-string
-Unix nanoseconds of the mutation that last wrote the row), and
-`update_count` (monotonic per-row write counter, starting at `1` on
-creation and incrementing on each subsequent update), giving rows the
-same envelope shape as Feed records plus built-in lifecycle counters.
-
-## Inspect Active Range placement
-
-
-
-Placement inspection is an authenticated operator control. Application Writers and Readers do not receive physical topology.
-
-
-
-```sql
-
-INSPECT PLACEMENT FOR FEED orders.created;
-
-```
-
-
-
-The standard three-Node Riverbed creates one RF3 Active Range at Feed creation. The legacy `TRANSFER ACTIVE RANGE OWNERSHIP` syntax is still recognized but deliberately rejected: metadata-only transfer could promote a follower without verified committed history. Local owner-movement verification exists, but an authenticated live operator cutover is not yet available.
-
-
-
-## Storage capacity Nodes
-
-
-
-Storage Node registration and retirement are authenticated operator controls. Application Writers and Readers do not receive physical topology.
-
-
-
-```sql
-
-REGISTER STORAGE NODE storage-4 AT https://storage-4:7271;
-
-REGISTER STORAGE NODE storage-4 AT https://storage-4:7271 WITH CERT PIN 0123abcd...|fedcba98...;
-
-REGISTER STORAGE NODE storage-4 AT https://storage-4:7271 WITH CAPABILITIES storage,compute,gateway;
-
-REPORT STORAGE NODE storage-4 CAPACITY cpu_cores=8, memory_bytes=17179869184, disk_total_bytes=1099511627776, disk_free_bytes=549755813888, network_mbps=10000, failure_domain='zone-a';
-
-SHOW STORAGE NODES;
-
-RETIRE STORAGE NODE storage-4;
-
-```
-
-
-
-Configured Control Plane Nodes seed the eligible storage pool, but the pool is no longer limited to voters. `REGISTER STORAGE NODE` persists a storage-capable Node in the catalog without making it a Control Plane voter. The endpoint becomes the Node's internal-plane address: every Node-to-Node transport (replication, recovery, repair, movement, Subscription progress, pressure sampling) resolves configured voter endpoints first and falls back to the registered catalog record, so a registered Node is reachable without restarting or reconfiguring the voters.
-
-
-
-`WITH CERT PIN` declares the Node's internal mTLS certificate fingerprints as blake3-256 hex (64 digits each), separated by `|`. The mTLS listener accepts a peer certificate when its fingerprint is pinned to the Node either in static configuration or in the replicated catalog, and every pin may belong to exactly one Node. Re-registering the same Node and endpoint replaces the pin set so certificates rotate without draining: supply old and new pins while the new certificate rolls out, then re-register with only the new pin once rotation completes. Registering an existing Node with a different endpoint is rejected so a typo cannot silently redirect placement traffic; retire the Node first to change its endpoint.
-
-
-
-`WITH CAPABILITIES` declares the Node's data-plane roles as a comma-separated subset of `storage,compute,gateway` (default: all three when the clause is absent). The `storage` role must be present — a Node without it is never a storage registration — and `voter` is rejected because Control Plane membership is configured voter topology, not a self-asserted capability. Re-registering refreshes the descriptor, so a Node's declared roles can change without a restart.
-
-
-
-`REPORT STORAGE NODE <id> CAPACITY key=value, ...` commits a Node's self-measured resources into the catalog (fields: `cpu_cores`, `memory_bytes`, `disk_total_bytes`, `disk_free_bytes`, `network_mbps`, `failure_domain`). Nodes emit these automatically on an interval; the command exists for interface parity and testing. Reports for identities the catalog does not know are refused, and a replayed or out-of-order report can never roll the committed measurement backwards.
-
-`SHOW STORAGE NODES` reports each Node's identity, `source` (`configured` or `registered`), endpoint, declared `capabilities`, last committed `capacity` report, current `eligible` flag, and `exclusions` naming why an ineligible Node is excluded (`draining`, `retired`, `storage_undeclared`, `capacity_unreported`, `capacity_stale`, `below_baseline`). Registered eligible Nodes participate in RF3 Active Range placement, which spreads each new Feed's replicas and Append Owner across the widened pool rather than always taking the first three Nodes.
-
-
-
-`RETIRE STORAGE NODE` removes an unreferenced Node's eligibility and persists across restart. Retirement is refused while the Node still holds an Active Range assignment; move or drain every placement off the Node first, so scale-in never reduces durability.
-
-
-
-### Draining a Node before removal
-
-
-
-```sql
-
-DRAIN STORAGE NODE storage-4;
-
-INSPECT DRAIN FOR STORAGE NODE storage-4;
-
-UNDRAIN STORAGE NODE storage-4;
-
-```
-
-
-
-`DRAIN STORAGE NODE` persists a draining flag: the Node keeps serving its existing replicas but is immediately excluded from every new placement and from move/replacement targeting. `SHOW STORAGE NODES` reports the `draining` flag alongside `eligible`.
-
-
-
-`INSPECT DRAIN FOR STORAGE NODE` is a read-only dry run returning the ordered move list required to vacate the Node — `PREPARE OWNER MOVE` before `PREPARE FOLLOWER MOVE` for owned ranges, `RECOVER SUBSCRIPTION PROGRESS OWNER` before `MOVE SUBSCRIPTION PROGRESS REPLICA` for owned progress shards — plus an `unplannable` list when no eligible replacement exists and a `ready_to_retire` flag once nothing references the Node.
-
-
-
-`UNDRAIN STORAGE NODE` clears the flag and restores eligibility. `RETIRE` clears it too, so a fully drained Node can be removed in the same session.
-
-
-
-`StorageDrainExecutor` (library) executes the inspected plan one move at a time through the same verified owner/follower and progress-replica machinery used by operator movement — never metadata-only swaps. It re-plans after every committed step, reports completed moves, `unplannable` references, and `ready_to_retire`, so automation can run a bounded drain loop rather than a blind multi-step script.
-
-
-
-When the Control Plane is configured and `WHITEWATER_ADMIN_API_KEY` is set, the leader runs `StorageDrainSupervisor` automatically: every few seconds it walks the marked Nodes and executes their plans through `AdminDrainDriver`, which invokes the same admin move endpoints an operator would call. The log reports each completed move, blocked `unplannable` references, and the `safe-to-remove` signal once a Node is fully drained; `RETIRE STORAGE NODE` then completes removal. The supervisor honors a movement disruption budget (`WHITEWATER_DRAIN_MOVE_BUDGET`, default 2): when that many Active Range move plans are already in flight — including plans wedged by a crashed driver — supervised drains wait instead of stacking freezes onto unresolved movement.
-
-
-
-## Rename resources
-
-
-
-```sql
-
-RENAME FEED orders.created
-
-  TO orders.accepted;
-
-```
-
-
-
-The FeedId and physical storage name remain unchanged. Writers and Readers continue to reference the same FeedId.
-
-
-
-Other logical identities can also be renamed:
-
-
-
-```sql
-
-RENAME WRITER checkout TO checkoutapi;
-
-RENAME READER audit TO complianceaudit;
-
-RENAME SUBSCRIPTION orders.billing TO orders.billingapi;
-
-RENAME ROLE orderanalytics TO businessanalytics;
-
-```
-
-
-
-A Domain containing active Feeds cannot currently be renamed. Rename or move its Feeds first.
-
-
-
-## Writer sessions
-
-
-
-```sql
-
-OPEN WRITER SESSION checkout;
-
-ALLOCATE WRITER SEQUENCE checkout EPOCH 1;
-
-DESCRIBE WRITER checkout;
-
-REVOKE WRITER SESSION checkout EPOCH 1;
-
-```
-
-
-
-Opening a new session increments the Writer epoch and fences every previous session. Sequence allocation is persisted by the Control Plane and idempotent when the caller retries with the same request ID. Revoked or stale epochs cannot allocate further sequences.
-
-
-
-## Seek Readers
-
-
-
-```sql
-
-SEEK READER audit TO BEGINNING;
-
-SEEK READER audit TO NOW;
-
-SEEK READER audit TO CURSOR 'AbGTj_j2...';
-
-```
-
-
-
-Seeking one Reader does not affect another Reader.
-
-
-
-## Seek Subscriptions
-
-
-
-```sql
-
-SEEK SUBSCRIPTION orders.billing TO BEGINNING;
-
-SEEK SUBSCRIPTION orders.billing TO NOW;
-
-SEEK SUBSCRIPTION orders.billing TO TIMESTAMP 1700000000000000000;
-
-SEEK SUBSCRIPTION orders.billing TO CURSOR 'a1b2c3';
-
-```
-
-
-
-A Subscription seek repositions the shared durable frontier so the next delivery to any member or declared Pipe starts from the new position — the operational primitive for reprocessing and recovery. `TIMESTAMP <ns>` targets ingest (acceptance) time, matching delivery order. `TO CURSOR <c>` resumes immediately after a delivered record Cursor: it resolves through the range owner, so it works on a single-range source while a split Feed refuses it (one Cursor cannot describe every Active Range position), and an unknown, uncommitted, or foreign-Feed Cursor fails closed. The catalog refuses `SEEK SUBSCRIPTION` with guidance because repositioning resolves real record positions — the data-plane Subscription seek endpoint (`POST /v1/subscriptions/seek`, admin-authenticated) commits it as one fenced progress mutation. It is refused while any member work lease is active (release or let leases expire first), replays idempotently on its request identity, and conflicts when a racing acknowledgement moves the frontier first.
-
-
-
-## Drop resources
-
-
-
-```sql
-
-DROP READER audit;
-
-DROP SUBSCRIPTION orders.billing;
-
-DROP WRITER checkout;
-
-DROP FEED orders.created;
-
-DROP ROLE orderanalytics;
-
-DROP DOMAIN orders;
-
-```
-
-
-
-Safety behavior:
-
-
-
-- A Feed with active Writers or Readers cannot be dropped.
-
-- Dropping a Feed does not purge physical history.
-
-- A Domain with active Feeds cannot be dropped.
-
-- Dropping a Role also removes its grants.
-
-- Dropped names remain reserved in v0.
-
-
-
-Permanent purge syntax is deliberately absent.
-
-
-
-## Complete setup example
-
-
-
-```sql
-
-CREATE DOMAIN orders;
-
-
-
-CREATE FEED orders.created;
-
-
-
-CREATE WRITER checkout
-
-  TO orders.created;
-
-
-
-CREATE READER audit
-
-  FROM orders.created
-
+-- Single-Feed Subscription with delayed delivery and retry quarantine
+CREATE SUBSCRIPTION orders.workers FROM orders.events
+  START AT BEGINNING
+  DELIVERY DELAY 30s
+  MAX DELIVERY ATTEMPTS 5 THEN QUARANTINE;
+
+-- Skip poison records instead of quarantining
+CREATE SUBSCRIPTION orders.metrics FROM orders.events
+  START AT NOW
+  MAX DELIVERY ATTEMPTS 3 THEN SKIP;
+
+-- Domain-wide Subscription (tracks every current and future Feed in `orders`)
+CREATE SUBSCRIPTION orders.all FROM DOMAIN orders
   START AT BEGINNING;
 
-
-
-CREATE READER analytics
-
-  FROM orders.created
-
-  START AT NOW;
-
-
-
-CREATE ROLE orderapplication;
-
-
-
-GRANT READ, WRITE
-
-  ON NAMESPACE orders.*
-
-  TO ROLE orderapplication;
-
-
-
-SHOW FEEDS;
-
-SHOW WRITERS;
-
-SHOW READERS;
-
-SHOW GRANTS;
-
-
-
-EXPLAIN ACCESS
-
-  FOR ROLE orderapplication
-
-  ACTION WRITE
-
-  ON FEED orders.created;
-
+-- Reposition shared Subscription progress
+SEEK SUBSCRIPTION orders.workers TO BEGINNING;
+SEEK SUBSCRIPTION orders.workers TO NOW;
 ```
 
+- **`FROM DOMAIN <domain>`**: Attaches existing Domain Feeds at the declared `START AT` policy, and automatically attaches newly created Feeds in the same catalog commit starting at their first retained record. Renames preserve membership by immutable `FeedId`; moving or dropping a Feed drains/fences only that Feed without pausing others. `DESCRIBE SUBSCRIPTION` reports per-Feed `member_feeds` states (`active`, `draining`, `blocked`).
+- **`DELIVERY DELAY <dur>`**: Holds records back until `ingest_time_ns + delay <= now` server-side (zero client polling hacks).
+- **`MAX DELIVERY ATTEMPTS <n> THEN QUARANTINE|SKIP`**: Bounds redelivery attempts (counted by reclaimed lease epochs, never clean acks). If `THEN ...` is omitted, defaults to `QUARANTINE`. Quarantined positions remain inspectable and releasable via seek/replay; `SKIP` commits a final disposition. Zero attempts is refused.
 
+---
 
-## Parser behavior
+## Managed Pipes (Forward, Enrich & Rolling Windows)
 
+A **Pipe** is a server-driven, exactly-once effect pipeline reading from an in-Domain Subscription and writing to a target Feed or StateStore. Pipe endpoints (output Feed, lookup StateStore, quarantine Feed, emit Feed) may reference resources in **any Domain**.
 
+### 1. Forward Pipe
 
-- Keywords are case-insensitive.
-
-- Resource names are lowercase and case-sensitive.
-
-- Statements are separated by semicolons.
-
-- Single-quoted values preserve spaces and semicolons.
-
-- Two adjacent single quotes represent one quote inside a quoted value.
-
-- A trailing semicolon is optional.
-
-
-
-## Planned language growth
-
-
-
-The next useful statements are:
-
-
+Relays records from a Subscription into an output Feed inside an atomic effect boundary.
 
 ```sql
-
-CREATE SUBSCRIPTION
-
-CREATE PIPE
-
-CREATE API KEY
-
-DENY
-
-REVOKE
-
-SHOW EFFECTIVE PERMISSIONS
-
-EXPLAIN RENAME
-
-READ
-
-TAIL
-
-GET
-
-BEGIN CONTROL
-
-COMMIT
-
-ROLLBACK
-
+CREATE PIPE orders.relay
+  FROM SUBSCRIPTION orders.workers
+  TO FEED analytics.orderscopy;
 ```
 
+### 2. Enrich Pipe
 
+Joins each incoming record against a StateStore by business Key (primary key or secondary `NAMED` key) with **zero co-partitioning**, stamping `enrich.payload`, `enrich.matched` (`"true"`/`"false"`), and `enrich.seq` onto the output record's Metadata.
 
-Control transactions will require replicated metadata consensus. Data-plane append/read and Index queries will continue to use typed protocol APIs on hot paths; WCL is primarily for control, inspection, testing, and administration.
+```sql
+CREATE PIPE orders.enrich
+  FROM SUBSCRIPTION orders.workers
+  TO FEED orders.enriched
+  ENRICH STATESTORE crm.customers STRICT NAMED 'email'
+  BY JSON 'customer_email'
+  MISS QUARANTINE orders.enrichdlq;
+```
 
+| Clause | Default | Behavior |
+|---|---|---|
+| `STRICT` | `Latest` (omitted) | Requires the serving StateStore replica to have applied through its committed frontier; retries drive rather than journaling a stale lookup. |
+| `NAMED '<key>'` | primary key | Looks up via a declared secondary named key on the StateStore instead of primary key. |
+| `BY <spec>` | *(required)* | Projects the lookup key from each record (`KEY`, `METADATA '<name>'`, or `JSON '<path>'`). |
+| `MISS DROP` | forward (`enrich.matched=false`) | Consumes unmatched/unprojectable records without emitting. |
+| `MISS QUARANTINE <feed>` | forward (`enrich.matched=false`) | Routes unmatched records to `<feed>` stamped `enrich.quarantine=true` inside the same atomic effect. |
+
+### 3. Rolling-Window Pipe
+
+Maintains exact trailing duration-`window` aggregates (`(pane_end - window, pane_end]`) per business Key in a target StateStore (which must declare non-unique named keys `key` and `pane`).
+
+```sql
+CREATE PIPE orders.hourly
+  FROM SUBSCRIPTION orders.workers
+  TO STATESTORE orders.hourlypanes
+  WINDOW 1h EVENT
+  WATERMARK 5m GRACE 30s
+  EXPIRE 2h
+  LIMIT KEYS 256 LIMIT BYTES 128KiB
+  BY JSON 'customer_id' SUM JSON 'amount'
+  EMIT TO FEED orders.hourlytotals;
+```
+
+| Clause | Rules & Behavior |
+|---|---|
+| `WINDOW <dur> [EVENT\|INGEST]` | Required duration (`ms\|s\|m\|h\|d\|w`). Clock defaults to `EVENT` (`event_time_ns`); `INGEST` uses `ingest_time_ns`. |
+| `MAX_LATE <dur>` | *(Event clock only; mutually exclusive with `WATERMARK`.)* Records arriving more than `MAX_LATE` behind their `event_time_ns` quarantine into a countable per-group row under sentinel pane `-1`. |
+| `WATERMARK <dur> [GRACE <dur>]` | *(Event clock only; mutually exclusive with `MAX_LATE`.)* Commits a durable monotone horizon `max(event_time) - WATERMARK`. Panes close once horizon passes `pane_end`. Late events within `horizon <= pane_end + GRACE` revise and re-emit with incremented `revision`; events past `GRACE` on every member window quarantine under pane `-1`. |
+| `EXPIRE <dur>` | Deletes closed pane rows and revision markers once `pane_end + EXPIRE` is behind the ingest/wall clock. Must exceed `MAX_LATE` or `GRACE` when paired. |
+| `LIMIT KEYS <n>` | Caps distinct active group keys (`1..=512`). Overflow accumulates into shared sentinel `__keycap__` under pane `-1`. |
+| `LIMIT BYTES <size>` | Caps accounted pane-state bytes (`1..=256KiB`, supports `KiB`/`KB`/etc.). Admission is all-or-nothing per record; overflow accumulates into `__bytecap__` under pane `-1`. |
+| `BY <spec> (COUNT \| SUM <spec> \| AVG <spec>)` | Grouping projection and aggregation function. |
+| `EMIT TO FEED <feed>` | *(Requires `MAX_LATE` or `WATERMARK`.)* Atomically publishes closed pane JSON (`{group, pane, pane_start_ns, pane_end_ns, window_start_ns, window_end_ns, count, sum, average, store_seq, revision}`) to `<feed>` and deletes the closed pane row. |
+
+### Pipe Lifecycle & Compute Leases
+
+```sql
+PAUSE PIPE orders.hourly;
+RESUME PIPE orders.hourly;
+MOVE PIPE COMPUTE LEASE orders.hourly TO NODE node-2;
+-- `LEASE` is optional: `MOVE PIPE COMPUTE orders.hourly TO NODE node-2;` also works
+```
+
+---
+
+## Cross-Riverbed Distributaries
+
+A **Riverbed Link** defines a remote Whitewater Riverbed connection (credentials are referenced by environment variable name — never stored as plaintext in WCL), and a **Distributary** continuously replicates a remote Feed or manual StateStore into a local target.
+
+```sql
+CREATE RIVERBED LINK dr
+  AT 'https://dr-1.internal:7071,https://dr-2.internal:7071'
+  WITH KEY ENV WHITEWATER_DR_API_KEY;
+
+CREATE DISTRIBUTARY orders.drfeed
+  FROM LINK dr FEED orders.events INTO orders.events;
+
+CREATE DISTRIBUTARY crm.drcustomers
+  FROM LINK dr STATE-STORE crm.customers INTO crm.customers;
+
+MOVE DISTRIBUTARY LEASE orders.drfeed TO NODE node-2;
+
+SHOW LINKS;
+SHOW DISTRIBUTARIES;
+DROP DISTRIBUTARY orders.drfeed;
+DROP LINK dr;
+```
+
+- Target Feeds or StateStores under an active Distributary cannot be dropped or erased until the Distributary is dropped.
+
+---
+
+## Security, RBAC, API Keys & Audit Trail
+
+### Roles & Namespace Permissions
+
+Permissions apply to dotted namespace patterns (`*`, `orders.*`, `orders.events`) for actions `READ`, `WRITE`, and `MANAGE`. Explicit `DENY` rules always win over `GRANT` (allow) rules.
+
+```sql
+CREATE ROLE orders.app;
+
+GRANT READ, WRITE ON NAMESPACE orders.* TO ROLE orders.app;
+DENY WRITE ON NAMESPACE orders.audit TO ROLE orders.app;
+
+-- Remove an allow grant or a deny grant
+REVOKE WRITE ON NAMESPACE orders.* FROM ROLE orders.app;
+REVOKE DENY WRITE ON NAMESPACE orders.audit FROM ROLE orders.app;
+
+-- Explain effective decision and matching rules
+EXPLAIN ACCESS FOR ROLE orders.app ACTION WRITE ON FEED orders.events;
+
+SHOW ROLES;
+SHOW GRANTS;
+```
+
+### Issued API-Key Identities
+
+Operators issue named API keys bound to a Role. **Only the 64-hex BLAKE3-256 verifier digest** is ever sent in WCL or persisted in the catalog — the plaintext secret stays with the caller.
+
+```sql
+ISSUE API KEY orders.checkoutsvc
+  ROLE orders.app
+  DIGEST 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef;
+
+ISSUE API KEY orders.tempjob
+  ROLE orders.app
+  DIGEST fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+  EXPIRES AT 1893456000000000000;
+
+REVOKE API KEY orders.tempjob;
+SHOW API KEYS;
+```
+
+- Catalog cap: 512 issued identities. Re-issuing an active name with identical `(role, digest, expires_at_ns)` is idempotent; conflicting re-issue refuses. Revoking tombstones the key and allows clean rotation under the same name.
+
+### Audit Trail
+
+```sql
+SHOW AUDIT EVENTS;
+SHOW AUDIT EVENTS LIMIT 50;
+```
+
+Returns newest-first administrative audit events from the bounded catalog trail.
+
+---
+
+## Inspection, Rename & Drop Lifecycle
+
+### `SHOW` (All 20 Catalog Surfaces)
+
+```sql
+SHOW DOMAINS;           -- alias: SHOW SPACES
+SHOW FEEDS;
+SHOW STATESTORES;       -- alias: SHOW STATE-STORES
+SHOW INDEXES;
+SHOW WRITERS;
+SHOW READERS;
+SHOW SUBSCRIPTIONS;
+SHOW PIPES;
+SHOW LINKS;
+SHOW DISTRIBUTARIES;
+SHOW ROLES;
+SHOW GRANTS;
+SHOW API KEYS;
+SHOW HISTORY POLICIES;
+SHOW LEGAL HOLDS;
+SHOW SCHEMAS;
+SHOW STORAGE NODES;
+SHOW COMPATIBILITY;
+SHOW AUDIT EVENTS LIMIT 25;
+```
+
+### `DESCRIBE`, `RENAME` & `DROP`
+
+Valid `<KIND>` values: `DOMAIN` (`SPACE`), `FEED`, `STATESTORE` (`STATE-STORE`), `INDEX`, `WRITER`, `READER`, `SUBSCRIPTION`, `PIPE`, `ROLE`, `LINK`, `DISTRIBUTARY`.
+
+```sql
+DESCRIBE DOMAIN orders;
+DESCRIBE FEED orders.events;
+DESCRIBE STATESTORE crm.customers;
+DESCRIBE SUBSCRIPTION orders.workers;
+DESCRIBE PIPE orders.hourly;
+
+RENAME FEED orders.events TO orders.v2;
+RENAME READER orders.audit TO orders.compliance;
+
+DROP PIPE orders.hourly;
+DROP SUBSCRIPTION orders.workers;
+DROP STATESTORE orders.hourlypanes;
+DROP FEED orders.v2;
+DROP DOMAIN orders;
+```
+
+- `RENAME` updates only the logical name; immutable UUIDs, physical storage paths, Writer bindings, Reader/Subscription progress, History Policies, Legal Holds, and Schemas stay attached.
+- `DROP FEED` tombstones catalog metadata (and refuses while a Legal Hold or active Distributary holds the Feed). Use `ERASE FEED` on an `ENCRYPTED` Feed for immediate cryptographic destruction and purge.
+
+---
+
+## Storage Nodes, Placement & Draining
+
+```sql
+-- Inspect Active Range replica placement for a Feed
+INSPECT PLACEMENT FOR FEED orders.events;
+
+-- Register a Node with optional mTLS cert pins (pipe-separated) and capability roles
+REGISTER STORAGE NODE store-4 AT http://store-4:7071
+  WITH CAPABILITIES storage, compute
+  WITH CERT PIN sha256:aaaa...|sha256:bbbb...;
+
+-- Operator capacity report (used in tests/offline modeling; live Nodes self-report)
+REPORT STORAGE NODE store-4 CAPACITY
+  cpu_cores=16, memory_bytes=68719476736, disk_total_bytes=1099511627776,
+  disk_free_bytes=800000000000, network_mbps=10000, failure_domain='az-a';
+
+-- Safe drain lifecycle before removing a Node
+DRAIN STORAGE NODE store-4;
+INSPECT DRAIN FOR STORAGE NODE store-4;
+-- Wait until safe_to_remove is true, then retire:
+RETIRE STORAGE NODE store-4;
+
+-- Abort a drain and return the Node to active service
+UNDRAIN STORAGE NODE store-4;
+```
+
+- `DRAIN STORAGE NODE` vacates Active Range replicas, Subscription progress replicas, Pipe compute leases, and Distributary leases cleanly with SLO-aware movement throttling. `RETIRE STORAGE NODE` refuses if the Node still holds any active ownership or replica.
+- `TRANSFER ACTIVE RANGE OWNERSHIP FOR FEED <feed> TO <node>` exists strictly as a legacy test/bootstrap command — in production, range movement uses verified frozen-boundary CAS cutovers driven by the drain supervisor and `/v1/admin/ranges/*`.
+
+---
+
+## Complete End-to-End Example
+
+```sql
+-- 1. Domain, Feeds, and automatic 1-week retention + 50GiB cap
+CREATE DOMAIN orders;
+CREATE FEED orders.events;
+CREATE FEED orders.enriched;
+CREATE FEED orders.dlq;
+CREATE FEED orders.pii ENCRYPTED;
+
+SET HISTORY POLICY ON DOMAIN orders TIER AFTER 30m EXPIRE AFTER 1w;
+SET HISTORY POLICY ON FEED orders.events EXPIRE AFTER 14d MAX RETAINED BYTES 50GiB;
+SET LEGAL HOLD ON FEED orders.pii REASON 'soc2-audit-2026';
+
+-- 2. Record schema metadata
+SET SCHEMA ON DOMAIN orders VALUE JSON SUBJECT 'orders-v1';
+
+-- 3. Manual StateStore and Secondary Index
+CREATE STATESTORE orders.customers KEYS email UNIQUE, region;
+CREATE INDEX orders.bycustomer ON orders.events FIELDS JSON 'customer_id';
+
+-- 4. Writer, Subscription with retry quarantine, and Enrich Pipe
+CREATE WRITER orders.checkout TO orders.events;
+CREATE SUBSCRIPTION orders.enrichersub FROM orders.events
+  START AT BEGINNING
+  DELIVERY DELAY 5s
+  MAX DELIVERY ATTEMPTS 5 THEN QUARANTINE;
+
+CREATE PIPE orders.enricher
+  FROM SUBSCRIPTION orders.enrichersub
+  TO FEED orders.enriched
+  ENRICH STATESTORE orders.customers STRICT BY JSON 'customer_id'
+  MISS QUARANTINE orders.dlq;
+
+-- 5. Least-privilege RBAC
+CREATE ROLE orders.service;
+GRANT READ, WRITE ON NAMESPACE orders.* TO ROLE orders.service;
+DENY WRITE ON NAMESPACE orders.pii TO ROLE orders.service;
+EXPLAIN ACCESS FOR ROLE orders.service ACTION WRITE ON FEED orders.events;
+```
+
+---
+
+## Planned Language Growth
+
+Statements not yet in WCL (tracked on the post-v1.0 roadmap):
+
+- **Atomic multi-statement control transactions** (`BEGIN CONTROL ... COMMIT / ROLLBACK`)
+- **Stream-to-stream join & session-window Pipe clauses**
+- **Ad-hoc data-plane inspection shortcuts** (`READ` / `TAIL` directly in WCL; currently served by `wwctl read` and `/v1/readers/temporary/fetch`)
+- **Effective permission rollups across all Feeds for a Role** (`SHOW EFFECTIVE PERMISSIONS FOR ROLE <name>`)

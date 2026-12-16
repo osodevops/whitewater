@@ -906,6 +906,14 @@ impl AdminClient {
         self.get("/v1/admin/support-bundle").await
     }
 
+    pub async fn control_plane_status(&self) -> Result<serde_json::Value, AdminClientError> {
+        self.get("/v1/admin/control-plane").await
+    }
+
+    pub async fn diagnostics_explain(&self) -> Result<serde_json::Value, AdminClientError> {
+        self.get("/v1/admin/diagnostics/explain").await
+    }
+
     async fn get<R>(&self, path: &str) -> Result<R, AdminClientError>
     where
         R: DeserializeOwned,

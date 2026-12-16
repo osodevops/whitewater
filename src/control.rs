@@ -8175,6 +8175,15 @@ fn split_statements(script: &str) -> Result<Vec<String>, ControlError> {
                 quoted = !quoted;
                 current.push(character);
             }
+            '-' if !quoted && chars.peek() == Some(&'-') => {
+                chars.next();
+                for skipped in chars.by_ref() {
+                    if skipped == '\n' {
+                        current.push('\n');
+                        break;
+                    }
+                }
+            }
             ';' if !quoted => {
                 if !current.trim().is_empty() {
                     statements.push(current.trim().to_owned());
@@ -8336,7 +8345,7 @@ fn parse_statement(statement: &str) -> Result<Command, ControlError> {
                         // Optional: `ENRICH STATESTORE <store> BY <spec>`
                         if tokens.get(9).is_some() {
                             expect_keyword(&tokens, 9, "ENRICH")?;
-                            expect_keyword(&tokens, 10, "STATESTORE")?;
+                            expect_statestore_keyword(&tokens, 10)?;
                             // `ENRICH STATESTORE <s> [STRICT] [NAMED '<n>']
                             //  BY <spec> [MISS DROP]`
                             let mut freshness = EnrichFreshness::Latest;
@@ -8406,7 +8415,7 @@ fn parse_statement(statement: &str) -> Result<Command, ControlError> {
                             operation: Box::new(PipeOperation::Forward),
                         })
                     }
-                    "STATESTORE" => {
+                    "STATESTORE" | "STATE-STORE" => {
                         expect_keyword(&tokens, 9, "WINDOW")?;
                         let window_ns = parse_duration_ns(token(&tokens, 10)?)?;
                         // Optional clock policy: `WINDOW 5m INGEST BY ...`;
@@ -8487,15 +8496,7 @@ fn parse_statement(statement: &str) -> Result<Command, ControlError> {
                                     );
                                 }
                                 "BYTES" => {
-                                    byte_limit = Some(
-                                        token(&tokens, at + 2)?.parse::<u64>().map_err(
-                                            |_| {
-                                                ControlError::Syntax(
-                                                    "LIMIT BYTES expects an unsigned integer".to_owned(),
-                                                )
-                                            },
-                                        )?,
-                                    );
+                                    byte_limit = Some(parse_byte_size(token(&tokens, at + 2)?)?);
                                 }
                                 other => {
                                     return Err(ControlError::Syntax(format!(
@@ -8709,86 +8710,57 @@ fn parse_statement(statement: &str) -> Result<Command, ControlError> {
                     consistency: IndexConsistency::Eventual,
                 })
             }
+            Some("STATESTORE") | Some("STATE-STORE") => parse_define_statestore(&tokens),
             _ => Err(ControlError::Syntax(
-                "CREATE supports DOMAIN, FEED, WRITER, READER, SUBSCRIPTION, PIPE, ROLE, and INDEX (SPACE is a compatibility alias)".to_owned(),
+                "CREATE supports DOMAIN, FEED, WRITER, READER, SUBSCRIPTION, PIPE, STATESTORE, INDEX, ROLE, RIVERBED LINK, and DISTRIBUTARY (SPACE is a compatibility alias)".to_owned(),
             )),
         },
         Some("DEFINE") => {
             // DEFINE STATESTORE <name> [FROM FEED <feed>]
             //          [KEYS <name>[ UNIQUE][, <name>[ UNIQUE]]*]
-            expect_keyword(&tokens, 1, "STATESTORE")?;
-            let name = token(&tokens, 2)?.to_owned();
-            let mut source = StateStoreSourceRequest::Manual;
-            let mut named_keys = Vec::new();
-            let mut position = 3;
-            // FROM FEED and KEYS are both optional, in either present/absent
-            // combination — check the actual keyword rather than position.
-            if position < tokens.len() && keyword(position).as_deref() == Some("FROM") {
-                expect_keyword(&tokens, position + 1, "FEED")?;
-                source = StateStoreSourceRequest::Feed {
-                    feed: token(&tokens, position + 2)?.to_owned(),
-                };
-                position += 3;
-            }
-            if position < tokens.len() {
-                expect_keyword(&tokens, position, "KEYS")?;
-                position += 1;
-                while position < tokens.len() {
-                    let key_name = token(&tokens, position)?.to_owned();
-                    position += 1;
-                    // `name = <extractor>` declares the source-Feed
-                    // projection; `name` alone keeps the manual-store
-                    // form where mutations carry the typed values.
-                    let mut extractor = None;
-                    if position < tokens.len() && keyword(position).as_deref() == Some("=") {
-                        let (spec, next) = parse_index_field_spec(
-                            &tokens,
-                            position + 1,
-                            "DEFINE STATESTORE KEYS",
-                        )?;
-                        extractor = Some(spec);
-                        position = next;
-                    }
-                    let mut unique = false;
-                    if position < tokens.len()
-                        && keyword(position).as_deref() == Some("UNIQUE")
-                    {
-                        unique = true;
-                        position += 1;
-                    }
-                    named_keys.push(NamedStateStoreKey {
-                        name: key_name,
-                        unique,
-                        extractor,
-                    });
-                    if position < tokens.len() {
-                        expect_keyword(&tokens, position, ",")?;
-                        position += 1;
-                    }
-                }
-            }
-            if named_keys.is_empty() {
-                // An empty trailing KEYS clause is a parse error; absence is fine.
-                if tokens
-                    .iter()
-                    .any(|token| token.eq_ignore_ascii_case("KEYS"))
-                {
-                    return Err(ControlError::Syntax(
-                        "DEFINE STATESTORE KEYS requires at least one key name".to_owned(),
-                    ));
-                }
-            }
-            Ok(Command::DefineStateStore {
-                name,
-                source,
-                named_keys,
-            })
+            expect_statestore_keyword(&tokens, 1)?;
+            parse_define_statestore(&tokens)
         }
-        Some("OPEN") => {
-            expect_keyword(&tokens, 1, "WRITER")?;
+        Some("OPEN") => match keyword(1).as_deref() {
+            Some("WRITER") => {
+                expect_keyword(&tokens, 2, "SESSION")?;
+                Ok(Command::OpenWriterSession {
+                    writer: token(&tokens, 3)?.to_owned(),
+                })
+            }
+            Some("READER") => {
+                expect_keyword(&tokens, 2, "SESSION")?;
+                let reader = token(&tokens, 3)?.to_owned();
+                let capacity = match keyword(4).as_deref() {
+                    None => 64,
+                    Some("CAPACITY") => token(&tokens, 5)?.parse::<usize>().map_err(|_| {
+                        ControlError::Syntax(
+                            "Reader session CAPACITY must be a positive integer".to_owned(),
+                        )
+                    })?,
+                    Some(other) => {
+                        return Err(ControlError::Syntax(format!(
+                            "OPEN READER SESSION accepts optional CAPACITY <n>, not {other}"
+                        )))
+                    }
+                };
+                Ok(Command::OpenReaderSession { reader, capacity })
+            }
+            _ => Err(ControlError::Syntax(
+                "OPEN supports WRITER SESSION and READER SESSION".to_owned(),
+            )),
+        },
+        Some("CLOSE") => {
+            expect_keyword(&tokens, 1, "READER")?;
             expect_keyword(&tokens, 2, "SESSION")?;
-            Ok(Command::OpenWriterSession {
-                writer: token(&tokens, 3)?.to_owned(),
+            expect_keyword(&tokens, 4, "EPOCH")?;
+            Ok(Command::CloseReaderSession {
+                reader: token(&tokens, 3)?.to_owned(),
+                session_epoch: token(&tokens, 5)?.parse().map_err(|_| {
+                    ControlError::Syntax(
+                        "Reader session epoch must be an unsigned integer".to_owned(),
+                    )
+                })?,
             })
         }
         Some("ALLOCATE") => {
@@ -8993,11 +8965,12 @@ fn parse_statement(statement: &str) -> Result<Command, ControlError> {
             _ => {
                 expect_keyword(&tokens, 1, "PIPE")?;
                 expect_keyword(&tokens, 2, "COMPUTE")?;
-                expect_keyword(&tokens, 4, "TO")?;
-                expect_keyword(&tokens, 5, "NODE")?;
+                let offset = usize::from(keyword(3).as_deref() == Some("LEASE"));
+                expect_keyword(&tokens, 4 + offset, "TO")?;
+                expect_keyword(&tokens, 5 + offset, "NODE")?;
                 Ok(Command::MovePipeComputeLease {
-                    pipe: token(&tokens, 3)?.to_owned(),
-                    new_owner: StorageNodeId::try_new(token(&tokens, 6)?.to_owned())
+                    pipe: token(&tokens, 3 + offset)?.to_owned(),
+                    new_owner: StorageNodeId::try_new(token(&tokens, 6 + offset)?.to_owned())
                         .map_err(|error| ControlError::Syntax(error.to_string()))?,
                     expected_compute_epoch: None,
                 })
@@ -9256,7 +9229,7 @@ fn parse_statement(statement: &str) -> Result<Command, ControlError> {
             let mut position = 6;
             if position >= tokens.len() {
                 return Err(ControlError::Syntax(
-                    "SET HISTORY POLICY requires at least one of TIER AFTER, EXPIRE AFTER,                      or MAX RETAINED BYTES"
+                    "SET HISTORY POLICY requires at least one of TIER AFTER, EXPIRE AFTER, or MAX RETAINED BYTES"
                         .to_owned(),
                 ));
             }
@@ -9278,12 +9251,7 @@ fn parse_statement(statement: &str) -> Result<Command, ControlError> {
                     "MAX" => {
                         expect_keyword(&tokens, position + 1, "RETAINED")?;
                         expect_keyword(&tokens, position + 2, "BYTES")?;
-                        let bytes: u64 = token(&tokens, position + 3)?.parse().map_err(|_| {
-                            ControlError::Syntax(format!(
-                                "MAX RETAINED BYTES '{}' is not a whole number",
-                                token(&tokens, position + 3).unwrap_or("")
-                            ))
-                        })?;
+                        let bytes = parse_byte_size(token(&tokens, position + 3)?)?;
                         if bytes == 0 {
                             return Err(ControlError::Syntax(
                                 "MAX RETAINED BYTES must be positive".to_owned(),
@@ -9294,7 +9262,7 @@ fn parse_statement(statement: &str) -> Result<Command, ControlError> {
                     }
                     other => {
                         return Err(ControlError::Syntax(format!(
-                            "SET HISTORY POLICY accepts TIER AFTER <dur>, EXPIRE AFTER <dur>,                              or MAX RETAINED BYTES <n>, not {other}"
+                            "SET HISTORY POLICY accepts TIER AFTER <dur>, EXPIRE AFTER <dur>, or MAX RETAINED BYTES <size>, not {other}"
                         )))
                     }
                 }
@@ -9337,7 +9305,7 @@ fn parse_statement(statement: &str) -> Result<Command, ControlError> {
                 Ok(Command::SetSchema { scope, schema })
             }
             other => Err(ControlError::Syntax(format!(
-                "SET accepts HISTORY POLICY or SCHEMA, not {}",
+                "SET accepts HISTORY POLICY, LEGAL HOLD, or SCHEMA, not {}",
                 other.unwrap_or("<missing>")
             ))),
         },
@@ -9508,7 +9476,7 @@ fn parse_resource_kind(token: &str) -> Result<ResourceKind, ControlError> {
         "SUBSCRIPTION" => Ok(ResourceKind::Subscription),
         "PIPE" => Ok(ResourceKind::Pipe),
         "INDEX" => Ok(ResourceKind::Index),
-        "STATESTORE" => Ok(ResourceKind::StateStore),
+        "STATESTORE" | "STATE-STORE" => Ok(ResourceKind::StateStore),
         "ROLE" => Ok(ResourceKind::Role),
         "LINK" => Ok(ResourceKind::RiverbedLink),
         "DISTRIBUTARY" => Ok(ResourceKind::Distributary),
@@ -9528,7 +9496,7 @@ fn parse_show_kind(token: &str) -> Result<ShowKind, ControlError> {
         "SUBSCRIPTIONS" => Ok(ShowKind::Subscriptions),
         "PIPES" => Ok(ShowKind::Pipes),
         "INDEXES" => Ok(ShowKind::Indexes),
-        "STATESTORES" => Ok(ShowKind::StateStores),
+        "STATESTORES" | "STATE-STORES" => Ok(ShowKind::StateStores),
         "ROLES" => Ok(ShowKind::Roles),
         "GRANTS" => Ok(ShowKind::Grants),
         "LINKS" => Ok(ShowKind::RiverbedLinks),
@@ -9575,8 +9543,85 @@ fn parse_index_field_spec(
     }
 }
 
-/// `<n><ms|s|m|h|d>` duration in nanoseconds, shared by WINDOW, EXPIRE,
-/// and DELIVERY DELAY clauses.
+fn expect_statestore_keyword(tokens: &[String], index: usize) -> Result<(), ControlError> {
+    let found = token(tokens, index)?;
+    if found.eq_ignore_ascii_case("STATESTORE") || found.eq_ignore_ascii_case("STATE-STORE") {
+        Ok(())
+    } else {
+        Err(ControlError::Syntax(format!(
+            "expected STATESTORE at position {}",
+            index + 1
+        )))
+    }
+}
+
+fn parse_define_statestore(tokens: &[String]) -> Result<Command, ControlError> {
+    let keyword = |index: usize| tokens.get(index).map(|t| t.to_ascii_uppercase());
+    let name = token(tokens, 2)?.to_owned();
+    let mut source = StateStoreSourceRequest::Manual;
+    let mut named_keys = Vec::new();
+    let mut position = 3;
+    // FROM FEED and KEYS are both optional, in either present/absent
+    // combination — check the actual keyword rather than position.
+    if position < tokens.len() && keyword(position).as_deref() == Some("FROM") {
+        expect_keyword(tokens, position + 1, "FEED")?;
+        source = StateStoreSourceRequest::Feed {
+            feed: token(tokens, position + 2)?.to_owned(),
+        };
+        position += 3;
+    }
+    if position < tokens.len() {
+        expect_keyword(tokens, position, "KEYS")?;
+        position += 1;
+        while position < tokens.len() {
+            let key_name = token(tokens, position)?.to_owned();
+            position += 1;
+            // `name = <extractor>` declares the source-Feed
+            // projection; `name` alone keeps the manual-store
+            // form where mutations carry the typed values.
+            let mut extractor = None;
+            if position < tokens.len() && keyword(position).as_deref() == Some("=") {
+                let (spec, next) =
+                    parse_index_field_spec(tokens, position + 1, "DEFINE STATESTORE KEYS")?;
+                extractor = Some(spec);
+                position = next;
+            }
+            let mut unique = false;
+            if position < tokens.len() && keyword(position).as_deref() == Some("UNIQUE") {
+                unique = true;
+                position += 1;
+            }
+            named_keys.push(NamedStateStoreKey {
+                name: key_name,
+                unique,
+                extractor,
+            });
+            if position < tokens.len() {
+                expect_keyword(tokens, position, ",")?;
+                position += 1;
+            }
+        }
+    }
+    if named_keys.is_empty() {
+        // An empty trailing KEYS clause is a parse error; absence is fine.
+        if tokens
+            .iter()
+            .any(|token| token.eq_ignore_ascii_case("KEYS"))
+        {
+            return Err(ControlError::Syntax(
+                "DEFINE STATESTORE KEYS requires at least one key name".to_owned(),
+            ));
+        }
+    }
+    Ok(Command::DefineStateStore {
+        name,
+        source,
+        named_keys,
+    })
+}
+
+/// `<n><ms|s|m|h|d|w>` duration in nanoseconds, shared by WINDOW, EXPIRE,
+/// HISTORY POLICY, and DELIVERY DELAY clauses.
 fn parse_duration_ns(token: &str) -> Result<u64, ControlError> {
     let split = token
         .find(|character: char| !character.is_ascii_digit())
@@ -9591,18 +9636,48 @@ fn parse_duration_ns(token: &str) -> Result<u64, ControlError> {
         "m" => 60 * 1_000_000_000,
         "h" => 3_600 * 1_000_000_000,
         "d" => 86_400 * 1_000_000_000,
+        "w" => 7 * 86_400 * 1_000_000_000,
         _ => {
             return Err(ControlError::Syntax(format!(
-                "duration '{token}' must end in ms, s, m, h, or d"
+                "duration '{token}' must end in ms, s, m, h, d, or w"
             )))
         }
     };
     number
         .checked_mul(factor)
         .filter(|value| *value > 0)
-        .ok_or_else(|| {
-            ControlError::Syntax(format!("WINDOW duration '{token}' overflows or is zero"))
-        })
+        .ok_or_else(|| ControlError::Syntax(format!("duration '{token}' overflows or is zero")))
+}
+
+/// Byte size supporting raw integers (`65536`) or IEC/SI suffixes
+/// (`B`, `KB`, `KiB`, `MB`, `MiB`, `GB`, `GiB`, `TB`, `TiB`).
+fn parse_byte_size(token: &str) -> Result<u64, ControlError> {
+    let split = token
+        .find(|character: char| !character.is_ascii_digit())
+        .unwrap_or(token.len());
+    let (number, unit) = token.split_at(split);
+    let number: u64 = number
+        .parse()
+        .map_err(|_| ControlError::Syntax(format!("byte size '{token}' is not a whole number")))?;
+    let factor: u64 = match unit.to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "kb" => 1_000,
+        "kib" => 1_024,
+        "mb" => 1_000_000,
+        "mib" => 1_024 * 1_024,
+        "gb" => 1_000_000_000,
+        "gib" => 1_024 * 1_024 * 1_024,
+        "tb" => 1_000_000_000_000,
+        "tib" => 1_024u64 * 1_024 * 1_024 * 1_024,
+        _ => {
+            return Err(ControlError::Syntax(format!(
+                "byte size '{token}' must be an integer or end in B, KB, KiB, MB, MiB, GB, GiB, TB, or TiB"
+            )))
+        }
+    };
+    number
+        .checked_mul(factor)
+        .ok_or_else(|| ControlError::Syntax(format!("byte size '{token}' overflows u64")))
 }
 
 /// `ON DOMAIN <name>` or `ON FEED <name>` — the shared scope clause
@@ -9631,7 +9706,7 @@ fn parse_policy_scope(
 fn validate_history_policy(policy: &HistoryPolicy) -> Result<(), ControlError> {
     if policy.is_empty() {
         return Err(ControlError::InvalidOperation(
-            "SET HISTORY POLICY requires at least one of TIER AFTER, EXPIRE AFTER,              or MAX RETAINED BYTES — use DROP HISTORY POLICY to revert to inheritance"
+            "SET HISTORY POLICY requires at least one of TIER AFTER, EXPIRE AFTER, or MAX RETAINED BYTES — use DROP HISTORY POLICY to revert to inheritance"
                 .to_owned(),
         ));
     }
@@ -17856,5 +17931,153 @@ mod tests {
         assert_eq!(data["feed_name"], "orders.events");
         assert_eq!(data["route_epoch"], table.route_epoch);
         assert_eq!(data["range_routes"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn wcl_supports_line_comments_week_durations_byte_sizes_and_ergonomic_aliases() {
+        let script = r#"
+            -- Line comment before statements
+            CREATE DOMAIN orders; -- inline comment
+            CREATE FEED orders.events;
+            -- 1w retention and human-readable byte ceiling
+            SET HISTORY POLICY ON FEED orders.events
+                TIER AFTER 12h
+                EXPIRE AFTER 1w
+                MAX RETAINED BYTES 50GiB;
+            -- CREATE STATESTORE and STATE-STORE aliases
+            CREATE STATESTORE orders.customers KEYS email UNIQUE, region;
+            CREATE STATE-STORE orders.mirror FROM FEED orders.events;
+            SHOW STATE-STORES;
+            DESCRIBE STATE-STORE orders.customers;
+            -- Quoted '--' must NOT be treated as a comment
+            SET LEGAL HOLD ON FEED orders.events REASON 'case -- 42; do not drop';
+            -- Reader session open/close symmetry
+            CREATE READER orders.audit FROM orders.events;
+            OPEN READER SESSION orders.audit;
+            OPEN READER SESSION orders.audit CAPACITY 128;
+            CLOSE READER SESSION orders.audit EPOCH 2;
+            -- MOVE PIPE COMPUTE accepts optional LEASE
+            MOVE PIPE COMPUTE orders.p TO NODE node-2;
+            MOVE PIPE COMPUTE LEASE orders.p TO NODE node-3;
+        "#;
+        let commands = parse_wcl(script).expect("enhanced WCL script should parse");
+        assert_eq!(commands.len(), 14);
+        assert_eq!(
+            commands[2],
+            Command::SetHistoryPolicy {
+                scope: PolicyScope::Feed {
+                    name: "orders.events".to_owned(),
+                },
+                policy: HistoryPolicy {
+                    tier_after_ns: Some(12 * 3_600 * 1_000_000_000),
+                    expire_after_ns: Some(7 * 86_400 * 1_000_000_000),
+                    max_retained_bytes: Some(50 * 1_024 * 1_024 * 1_024),
+                },
+            }
+        );
+        assert!(matches!(
+            &commands[3],
+            Command::DefineStateStore { name, named_keys, .. }
+            if name == "orders.customers" && named_keys.len() == 2
+        ));
+        assert!(matches!(
+            &commands[4],
+            Command::DefineStateStore { name, source: StateStoreSourceRequest::Feed { feed }, .. }
+            if name == "orders.mirror" && feed == "orders.events"
+        ));
+        assert_eq!(
+            commands[5],
+            Command::Show {
+                kind: ShowKind::StateStores,
+                limit: None,
+            }
+        );
+        assert_eq!(
+            commands[6],
+            Command::Describe {
+                kind: ResourceKind::StateStore,
+                name: "orders.customers".to_owned(),
+            }
+        );
+        assert_eq!(
+            commands[7],
+            Command::SetLegalHold {
+                feed: "orders.events".to_owned(),
+                reason: Some("case -- 42; do not drop".to_owned()),
+            }
+        );
+        assert_eq!(
+            commands[9],
+            Command::OpenReaderSession {
+                reader: "orders.audit".to_owned(),
+                capacity: 64,
+            }
+        );
+        assert_eq!(
+            commands[10],
+            Command::OpenReaderSession {
+                reader: "orders.audit".to_owned(),
+                capacity: 128,
+            }
+        );
+        assert_eq!(
+            commands[11],
+            Command::CloseReaderSession {
+                reader: "orders.audit".to_owned(),
+                session_epoch: 2,
+            }
+        );
+        assert!(matches!(
+            &commands[12],
+            Command::MovePipeComputeLease { pipe, new_owner, .. }
+            if pipe == "orders.p" && new_owner.as_str() == "node-2"
+        ));
+        assert!(matches!(
+            &commands[13],
+            Command::MovePipeComputeLease { pipe, new_owner, .. }
+            if pipe == "orders.p" && new_owner.as_str() == "node-3"
+        ));
+
+        let window_cmd = parse_wcl(
+            "CREATE PIPE orders.w FROM SUBSCRIPTION orders.s              TO STATE-STORE orders.panes WINDOW 1w LIMIT BYTES 256KiB BY KEY COUNT;",
+        )
+        .expect("window pipe with 1w and 256KiB");
+        assert!(matches!(
+            &window_cmd[0],
+            Command::DefinePipe { operation, .. }
+            if matches!(
+                operation.as_ref(),
+                PipeOperation::Window {
+                    window_ns,
+                    byte_limit: Some(262_144),
+                    ..
+                } if *window_ns == 7 * 86_400 * 1_000_000_000
+            )
+        ));
+
+        assert!(
+            parse_wcl("SET HISTORY POLICY ON FEED orders.events MAX RETAINED BYTES 0GiB;").is_err()
+        );
+        assert!(
+            parse_wcl("SET HISTORY POLICY ON FEED orders.events MAX RETAINED BYTES 10XB;").is_err()
+        );
+        assert!(parse_wcl("SET HISTORY POLICY ON FEED orders.events EXPIRE AFTER 0w;").is_err());
+    }
+
+    #[tokio::test]
+    async fn wcl_open_and_close_reader_session_round_trip() {
+        let directory = TempDir::new().unwrap();
+        let control = new_controller(&directory);
+        let exec = control
+            .execute(
+                "CREATE DOMAIN orders;                  CREATE FEED orders.events;                  CREATE READER orders.audit FROM orders.events;                  OPEN READER SESSION orders.audit CAPACITY 32;                  CLOSE READER SESSION orders.audit EPOCH 1;",
+            )
+            .await
+            .expect("reader session open/close via WCL");
+        assert_eq!(exec.results.len(), 5);
+        assert_eq!(exec.results[3].data["session_epoch"], 1);
+        assert_eq!(exec.results[3].data["session_capacity"], 32);
+        assert_eq!(exec.results[3].data["session_active"], true);
+        assert_eq!(exec.results[4].data["session_active"], false);
     }
 }
