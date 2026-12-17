@@ -138,11 +138,11 @@ class AcceptanceLaneTests(unittest.TestCase):
         self.assertEqual(
             [lane.name for lane in lanes],
             ["verify-mutating", "verify-reads-a", "sdk-languages",
-             "isolated-zone", "pipe", "hotkeys", "disk-full"],
+             "isolated-zone", "pipe", "hotkeys", "disk-full", "mixed-version"],
         )
         self.assertEqual(lanes[1].scripts, runner.VERIFY_READS)
         lanes, _ = runner.parse_invocation([], {"WHITEWATER_ACCEPTANCE_LANES": "3"})
-        self.assertEqual(len(lanes), 8)
+        self.assertEqual(len(lanes), 9)
         self.assertEqual(lanes[1].scripts + lanes[2].scripts, runner.VERIFY_READS)
 
     def test_no_lane_selector_is_the_serial_legacy_mode(self):

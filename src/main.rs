@@ -176,7 +176,7 @@ async fn main() -> Result<()> {
                     (*id, BasicNode::new(address))
                 })
                 .collect::<BTreeMap<_, _>>();
-            Some(Arc::new(
+            let plane = if peers.contains_key(&node_id) {
                 ControlPlane::start(
                     node_id,
                     peers,
@@ -185,8 +185,19 @@ async fn main() -> Result<()> {
                     control.clone(),
                     Some(build_internal_client(Duration::from_secs(30))?),
                 )
-                .await?,
-            ))
+                .await?
+            } else {
+                ControlPlane::start_learner(
+                    node_id,
+                    peers,
+                    key,
+                    config.data_dir.join("control-plane-raft.json"),
+                    control.clone(),
+                    Some(build_internal_client(Duration::from_secs(30))?),
+                )
+                .await?
+            };
+            Some(Arc::new(plane))
         }
         _ => None,
     };

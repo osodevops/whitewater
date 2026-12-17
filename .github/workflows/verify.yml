@@ -35,7 +35,7 @@ jobs:
       # A failed leg must not cancel the others — they are the coverage.
       fail-fast: false
       matrix:
-        lane: [verify-mutating, verify-reads-a, verify-reads-b, sdk-languages, isolated-zone, pipe, hotkeys, disk-full]
+        lane: [verify-mutating, verify-reads-a, verify-reads-b, sdk-languages, isolated-zone, pipe, hotkeys, disk-full, mixed-version]
     env:
       # Hosted runners throttle under load — give owner recovery headroom.
       MANY_READERS_OWNER_RECOVERY_TIMEOUT: "360"

@@ -1,0 +1,58 @@
+name: whitewater-mixed-version
+
+# Isolated three-Node Riverbed for rolling mixed-version upgrade acceptance
+# (scripts/test-mixed-version-upgrade.py). Owns the 7681-7683 port block so it
+# is completely disjoint from every other acceptance lane. Each Node accepts an
+# independent image tag (`WHITEWATER_NODE{1,2,3}_IMAGE`) so N-1 and N binaries
+# run side-by-side during the rolling restart while preserving persistent data
+# volumes across each Node upgrade.
+
+x-env: &node-environment
+  WHITEWATER_SEEDS: node1:7070,node2:7070,node3:7070
+  WHITEWATER_NODE_CAPACITY: 100
+  WHITEWATER_ADMIN_API_KEY: ${WHITEWATER_ADMIN_API_KEY:-whitewater-local-development-admin-key}
+  WHITEWATER_CONTROL_NODES: 1@node1:7070,2@node2:7070,3@node3:7070
+  WHITEWATER_CONTROL_PLANE_KEY: ${WHITEWATER_CONTROL_PLANE_KEY:-whitewater-local-development-control-key}
+  WHITEWATER_INTERNAL_TRANSPORT: ${WHITEWATER_INTERNAL_TRANSPORT:-insecure}
+
+services:
+  node1:
+    image: ${WHITEWATER_NODE1_IMAGE:-whitewater-verify-node:latest}
+    ports:
+      - "7681:7070"
+    environment:
+      <<: *node-environment
+      WHITEWATER_NODE_ID: whitewater-mixed-version-node1
+      WHITEWATER_CONTROL_NODE_ID: 1
+      WHITEWATER_ADVERTISE_URL: http://node1:7070
+    volumes:
+      - node1-data:/var/lib/whitewater
+
+  node2:
+    image: ${WHITEWATER_NODE2_IMAGE:-whitewater-verify-node:latest}
+    ports:
+      - "7682:7070"
+    environment:
+      <<: *node-environment
+      WHITEWATER_NODE_ID: whitewater-mixed-version-node2
+      WHITEWATER_CONTROL_NODE_ID: 2
+      WHITEWATER_ADVERTISE_URL: http://node2:7070
+    volumes:
+      - node2-data:/var/lib/whitewater
+
+  node3:
+    image: ${WHITEWATER_NODE3_IMAGE:-whitewater-verify-node:latest}
+    ports:
+      - "7683:7070"
+    environment:
+      <<: *node-environment
+      WHITEWATER_NODE_ID: whitewater-mixed-version-node3
+      WHITEWATER_CONTROL_NODE_ID: 3
+      WHITEWATER_ADVERTISE_URL: http://node3:7070
+    volumes:
+      - node3-data:/var/lib/whitewater
+
+volumes:
+  node1-data:
+  node2-data:
+  node3-data:

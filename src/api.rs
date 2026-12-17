@@ -827,6 +827,26 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/admin/demand/indexes", get(admin_index_demand))
         .route("/v1/admin/demand/feeds", get(admin_feed_demand))
         .route("/v1/admin/control-plane", get(control_plane_status))
+        .route(
+            "/v1/admin/control-plane/learners",
+            post(control_plane_add_learner),
+        )
+        .route(
+            "/v1/admin/control-plane/voters/promote",
+            post(control_plane_promote_voter),
+        )
+        .route(
+            "/v1/admin/control-plane/voters/replace",
+            post(control_plane_replace_voter),
+        )
+        .route(
+            "/v1/admin/control-plane/voters/remove",
+            post(control_plane_remove_voter),
+        )
+        .route(
+            "/v1/admin/autoscale/evaluate",
+            post(admin_autoscale_evaluate),
+        )
         .route("/v1/admin/backup", post(admin_backup))
         .route("/v1/admin/support-bundle", get(admin_support_bundle))
         .route("/v1/admin/diagnostics/explain", post(diagnostics_explain))
@@ -1606,6 +1626,97 @@ async fn control_plane_status(
     authorize_admin(&state, &headers)?;
     let control_plane = require_control_plane(&state)?;
     Ok(Json(control_plane.status().await))
+}
+
+#[derive(Deserialize)]
+struct AddLearnerRequest {
+    node_id: u64,
+    addr: String,
+    #[serde(default = "default_true")]
+    blocking: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct VoterNodeRequest {
+    node_id: u64,
+}
+
+#[derive(Deserialize)]
+struct ReplaceVoterRequest {
+    remove_node_id: u64,
+    add_node_id: u64,
+    add_addr: String,
+}
+
+async fn control_plane_add_learner(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AddLearnerRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    authorize_admin(&state, &headers)?;
+    let control_plane = require_control_plane(&state)?;
+    let status = control_plane
+        .add_learner(req.node_id, req.addr, req.blocking)
+        .await?;
+    Ok(Json(status))
+}
+
+async fn control_plane_promote_voter(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<VoterNodeRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    authorize_admin(&state, &headers)?;
+    let control_plane = require_control_plane(&state)?;
+    let status = control_plane.promote_voter(req.node_id).await?;
+    Ok(Json(status))
+}
+
+async fn control_plane_replace_voter(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ReplaceVoterRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    authorize_admin(&state, &headers)?;
+    let control_plane = require_control_plane(&state)?;
+    let status = control_plane
+        .replace_voter(req.remove_node_id, req.add_node_id, req.add_addr)
+        .await?;
+    Ok(Json(status))
+}
+
+#[derive(Deserialize)]
+struct AutoscaleEvaluateRequest {
+    #[serde(default)]
+    policy: crate::autoscale::RoleBaselinePolicy,
+    nodes: Vec<crate::autoscale::FleetNodeObservation>,
+}
+
+async fn admin_autoscale_evaluate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AutoscaleEvaluateRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    authorize_admin(&state, &headers)?;
+    req.policy.validate().map_err(ApiError::bad_request)?;
+    let mut scaler = crate::autoscale::RoleAwareAutoscaler::default();
+    let decisions = scaler.evaluate_fleet(&req.policy, &req.nodes);
+    Ok(Json(serde_json::json!({ "decisions": decisions })))
+}
+
+async fn control_plane_remove_voter(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<VoterNodeRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    authorize_admin(&state, &headers)?;
+    let control_plane = require_control_plane(&state)?;
+    let status = control_plane.remove_voter(req.node_id).await?;
+    Ok(Json(status))
 }
 
 fn require_control_plane(state: &AppState) -> Result<&Arc<ControlPlane>, ApiError> {

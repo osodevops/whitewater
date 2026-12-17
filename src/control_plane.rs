@@ -568,7 +568,7 @@ pub struct InternalWriteResponse {
     pub leader_id: Option<ControlNodeId>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ControlPlaneStatus {
     pub node_id: ControlNodeId,
     pub leader_id: Option<ControlNodeId>,
@@ -577,6 +577,10 @@ pub struct ControlPlaneStatus {
     pub last_log_index: Option<u64>,
     pub last_applied_index: Option<u64>,
     pub membership: Vec<ControlNodeId>,
+    #[serde(default)]
+    pub learners: Vec<ControlNodeId>,
+    #[serde(default)]
+    pub nodes: BTreeMap<ControlNodeId, String>,
     pub catalog_revision: u64,
 }
 
@@ -673,6 +677,68 @@ impl ControlPlane {
             controller,
             http,
         })
+    }
+
+    /// Start a standalone Control Plane learner Node that waits for an
+    /// existing cluster's leader to add it via `add_learner` / `replace_voter`.
+    pub async fn start_learner(
+        node_id: ControlNodeId,
+        peers: BTreeMap<ControlNodeId, BasicNode>,
+        key: String,
+        storage_path: impl Into<PathBuf>,
+        controller: Arc<ControlController>,
+        http: Option<reqwest::Client>,
+    ) -> Result<Self, ControlPlaneError> {
+        if node_id == 0 {
+            return Err(ControlPlaneError::Rejected(
+                "Control Plane node_id must be greater than zero".to_owned(),
+            ));
+        }
+        if key.len() < 24 {
+            return Err(ControlPlaneError::Unavailable(
+                "WHITEWATER_CONTROL_PLANE_KEY must contain at least 24 characters".to_owned(),
+            ));
+        }
+        let store = PersistentRaftStore::open(storage_path, controller.clone())?;
+        let (log_store, state_machine) = Adaptor::new(store);
+        let config = Arc::new(
+            Config {
+                cluster_name: "whitewater-control-plane".to_owned(),
+                heartbeat_interval: 2_000,
+                election_timeout_min: 4_000,
+                election_timeout_max: 8_000,
+                snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(500),
+                max_in_snapshot_log_to_keep: 100,
+                ..Default::default()
+            }
+            .validate()
+            .map_err(|error| ControlPlaneError::Unavailable(error.to_string()))?,
+        );
+        let http = http.unwrap_or_default();
+        let network = ControlNetworkFactory {
+            key: key.clone(),
+            http: http.clone(),
+            configured_peers: Arc::new(peers.clone()),
+        };
+        let raft = Raft::new(node_id, config, network, log_store, state_machine)
+            .await
+            .map_err(|error| ControlPlaneError::Unavailable(error.to_string()))?;
+        Ok(Self {
+            node_id,
+            peers: Arc::new(peers),
+            key,
+            raft,
+            controller,
+            http,
+        })
+    }
+
+    fn peer_addr(&self, node_id: ControlNodeId) -> Option<String> {
+        let metrics = self.raft.metrics().borrow().clone();
+        if let Some(node) = metrics.membership_config.membership().get_node(&node_id) {
+            return Some(node.addr.clone());
+        }
+        self.peers.get(&node_id).map(|peer| peer.addr.clone())
     }
 
     pub async fn initialize(&self) -> Result<(), ControlPlaneError> {
@@ -804,13 +870,13 @@ impl ControlPlane {
         commands: Vec<Command>,
         request_id: Uuid,
     ) -> Result<ControlExecution, ControlPlaneError> {
-        let leader = self.peers.get(&leader_id).ok_or_else(|| {
+        let leader_addr = self.peer_addr(leader_id).ok_or_else(|| {
             ControlPlaneError::Unavailable(format!("leader {leader_id} has no address"))
         })?;
         let response = self
             .http
             .post(internal_peer_url(
-                &leader.addr,
+                &leader_addr,
                 "/internal/control-plane/commands",
             ))
             .header("x-whitewater-control-key", &self.key)
@@ -854,13 +920,13 @@ impl ControlPlane {
         let leader_id = self.raft.current_leader().await.ok_or_else(|| {
             ControlPlaneError::Unavailable("leader election is in progress".to_owned())
         })?;
-        let leader = self.peers.get(&leader_id).ok_or_else(|| {
+        let leader_addr = self.peer_addr(leader_id).ok_or_else(|| {
             ControlPlaneError::Unavailable(format!("leader {leader_id} has no address"))
         })?;
         let response = self
             .http
             .post(internal_peer_url(
-                &leader.addr,
+                &leader_addr,
                 "/internal/control-plane/write",
             ))
             .header("x-whitewater-control-key", &self.key)
@@ -907,6 +973,7 @@ impl ControlPlane {
 
     pub async fn status(&self) -> ControlPlaneStatus {
         let metrics = self.raft.metrics().borrow().clone();
+        let mem = metrics.membership_config.membership();
         ControlPlaneStatus {
             node_id: self.node_id,
             leader_id: metrics.current_leader,
@@ -914,9 +981,168 @@ impl ControlPlane {
             current_term: metrics.current_term,
             last_log_index: metrics.last_log_index,
             last_applied_index: metrics.last_applied.map(|log_id| log_id.index),
-            membership: metrics.membership_config.membership().voter_ids().collect(),
+            membership: mem.voter_ids().collect(),
+            learners: mem.learner_ids().collect(),
+            nodes: mem.nodes().map(|(id, n)| (*id, n.addr.clone())).collect(),
             catalog_revision: self.controller.revision().await,
         }
+    }
+
+    fn require_leader(&self) -> Result<(), ControlPlaneError> {
+        let leader = self.raft.metrics().borrow().current_leader;
+        if leader != Some(self.node_id) {
+            return Err(ControlPlaneError::Unavailable(format!(
+                "Control Plane membership changes must run on the leader (current leader: {leader:?})"
+            )));
+        }
+        Ok(())
+    }
+
+    pub async fn add_learner(
+        &self,
+        node_id: ControlNodeId,
+        addr: String,
+        blocking: bool,
+    ) -> Result<ControlPlaneStatus, ControlPlaneError> {
+        self.require_leader()?;
+        if node_id == 0 || addr.trim().is_empty() {
+            return Err(ControlPlaneError::Rejected(
+                "learner node_id must be > 0 and addr must not be empty".to_owned(),
+            ));
+        }
+        if self
+            .raft
+            .metrics()
+            .borrow()
+            .membership_config
+            .membership()
+            .voter_ids()
+            .any(|id| id == node_id)
+        {
+            return Err(ControlPlaneError::Rejected(format!(
+                "node {node_id} is already a Control Plane voter"
+            )));
+        }
+        let node = BasicNode {
+            addr: addr.trim().to_owned(),
+        };
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            self.raft.add_learner(node_id, node, blocking),
+        )
+        .await
+        .map_err(|_| ControlPlaneError::Unavailable("add_learner timed out".to_owned()))?
+        .map_err(|e| ControlPlaneError::Unavailable(e.to_string()))?;
+        Ok(self.status().await)
+    }
+
+    pub async fn promote_voter(
+        &self,
+        node_id: ControlNodeId,
+    ) -> Result<ControlPlaneStatus, ControlPlaneError> {
+        self.require_leader()?;
+        let metrics = self.raft.metrics().borrow().clone();
+        let mem = metrics.membership_config.membership();
+        let mut voters: std::collections::BTreeSet<ControlNodeId> = mem.voter_ids().collect();
+        if voters.contains(&node_id) {
+            return Err(ControlPlaneError::Rejected(format!(
+                "node {node_id} is already a voter"
+            )));
+        }
+        if !mem.learner_ids().any(|id| id == node_id) {
+            return Err(ControlPlaneError::Rejected(format!(
+                "node {node_id} must join and catch up as a learner before voter promotion"
+            )));
+        }
+        voters.insert(node_id);
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            self.raft.change_membership(voters, false),
+        )
+        .await
+        .map_err(|_| ControlPlaneError::Unavailable("promote_voter timed out".to_owned()))?
+        .map_err(|e| ControlPlaneError::Unavailable(e.to_string()))?;
+        Ok(self.status().await)
+    }
+
+    pub async fn replace_voter(
+        &self,
+        remove_node_id: ControlNodeId,
+        add_node_id: ControlNodeId,
+        add_addr: String,
+    ) -> Result<ControlPlaneStatus, ControlPlaneError> {
+        self.require_leader()?;
+        if remove_node_id == add_node_id {
+            return Err(ControlPlaneError::Rejected(
+                "remove_node_id and add_node_id must differ".to_owned(),
+            ));
+        }
+        if add_node_id == 0 || add_addr.trim().is_empty() {
+            return Err(ControlPlaneError::Rejected(
+                "replacement node_id must be > 0 and add_addr must not be empty".to_owned(),
+            ));
+        }
+        let metrics = self.raft.metrics().borrow().clone();
+        let mem = metrics.membership_config.membership();
+        let mut voters: std::collections::BTreeSet<ControlNodeId> = mem.voter_ids().collect();
+        if !voters.contains(&remove_node_id) {
+            return Err(ControlPlaneError::Rejected(format!(
+                "node {remove_node_id} is not a current voter"
+            )));
+        }
+        let already =
+            voters.contains(&add_node_id) || mem.learner_ids().any(|id| id == add_node_id);
+        if !already {
+            self.add_learner(add_node_id, add_addr, true).await?;
+        }
+        voters.remove(&remove_node_id);
+        voters.insert(add_node_id);
+        if voters.len() < 3 {
+            return Err(ControlPlaneError::Rejected(
+                "Control Plane requires at least three voters".to_owned(),
+            ));
+        }
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            self.raft.change_membership(voters, false),
+        )
+        .await
+        .map_err(|_| ControlPlaneError::Unavailable("replace_voter timed out".to_owned()))?
+        .map_err(|e| ControlPlaneError::Unavailable(e.to_string()))?;
+        Ok(self.status().await)
+    }
+
+    pub async fn remove_voter(
+        &self,
+        node_id: ControlNodeId,
+    ) -> Result<ControlPlaneStatus, ControlPlaneError> {
+        self.require_leader()?;
+        let mut voters: std::collections::BTreeSet<ControlNodeId> = self
+            .raft
+            .metrics()
+            .borrow()
+            .membership_config
+            .membership()
+            .voter_ids()
+            .collect();
+        if !voters.remove(&node_id) {
+            return Err(ControlPlaneError::Rejected(format!(
+                "node {node_id} is not a current voter"
+            )));
+        }
+        if voters.len() < 3 {
+            return Err(ControlPlaneError::Rejected(
+                "refusing to drop below three Control Plane voters".to_owned(),
+            ));
+        }
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            self.raft.change_membership(voters, false),
+        )
+        .await
+        .map_err(|_| ControlPlaneError::Unavailable("remove_voter timed out".to_owned()))?
+        .map_err(|e| ControlPlaneError::Unavailable(e.to_string()))?;
+        Ok(self.status().await)
     }
 
     pub fn raft(&self) -> &ControlRaft {

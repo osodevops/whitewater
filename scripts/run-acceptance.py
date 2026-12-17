@@ -113,6 +113,7 @@ HOTKEYS = ("test-hot-keys.py",)
 # The disk-full fault scenario owns the 7671-7673 port block and its
 # `whitewater-disk-full` project — disjoint from every other lane.
 DISK_FULL = ("test-disk-full.py",)
+MIXED_VERSION = ("test-mixed-version-upgrade.py",)
 
 # Verify lanes past the first publish on their own port base and subnet so a
 # single Docker host can run several fixtures; these ranges are disjoint
@@ -241,6 +242,7 @@ def lane_catalog(verify_count: int = DEFAULT_VERIFY_LANES) -> list[Lane]:
         Lane("pipe", PIPE),
         Lane("hotkeys", HOTKEYS),
         Lane("disk-full", DISK_FULL),
+        Lane("mixed-version", MIXED_VERSION),
     ]
 
 
