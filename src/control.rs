@@ -2579,15 +2579,21 @@ pub struct ControlExecution {
     pub results: Vec<StatementResult>,
 }
 
+/// Display prefixes of [`ControlError::AlreadyExists`] / [`ControlError::NotFound`].
+/// A Raft-replicated refusal reaches the API layer as this text only, so the
+/// prefixes are the single source both the error type and the code mapping use.
+pub const ALREADY_EXISTS_PREFIX: &str = "resource already exists: ";
+pub const NOT_FOUND_PREFIX: &str = "resource not found: ";
+
 #[derive(Debug, Error)]
 pub enum ControlError {
     #[error("WCL syntax error: {0}")]
     Syntax(String),
     #[error("invalid name: {0}")]
     InvalidName(String),
-    #[error("resource already exists: {0}")]
+    #[error("{ALREADY_EXISTS_PREFIX}{0}")]
     AlreadyExists(String),
-    #[error("resource not found: {0}")]
+    #[error("{NOT_FOUND_PREFIX}{0}")]
     NotFound(String),
     #[error("operation is not allowed: {0}")]
     InvalidOperation(String),
@@ -2600,6 +2606,15 @@ pub enum ControlError {
 }
 
 impl ControlError {
+    /// Machine-actionable code for the protocol error envelope, if any.
+    pub fn code(&self) -> Option<&'static str> {
+        match self {
+            Self::AlreadyExists(_) => Some("resource.exists"),
+            Self::NotFound(_) => Some("resource.not_found"),
+            _ => None,
+        }
+    }
+
     pub fn is_client_error(&self) -> bool {
         matches!(
             self,
@@ -11562,7 +11577,9 @@ fn persist_state(path: &Path, state: &CatalogState) -> Result<(), ControlError> 
     }
     // Temp + fsync + rename: a crash or a concurrent backup copy must
     // always observe a complete catalog, never a torn serialization.
-    let bytes = serde_json::to_vec_pretty(state)?;
+    // Compact JSON: this runs on every Control Plane write, and pretty
+    // printing made each rewrite ~40% larger for no reader's benefit.
+    let bytes = serde_json::to_vec(state)?;
     let temporary = path.with_extension("tmp");
     let mut file = std::fs::File::create(&temporary)?;
     std::io::Write::write_all(&mut file, &bytes)?;

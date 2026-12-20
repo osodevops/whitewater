@@ -81,6 +81,8 @@ Defined client-visible classes (exhaustive today, extendable):
 | `lease.stale_lease` | 409 | Member's work lease expired or was superseded |
 | `lease.capacity` | 409 | Member or Subscription work cap reached; back off |
 | `conflict` | 409 | Generic fencing conflict not covered by a `code` |
+| `resource.exists` | 400 | A create named a resource that is already declared; "create if missing" helpers treat it as success |
+| `resource.not_found` | 400 | The named resource is not declared |
 | `ambiguous` | 5xx after uncertain outcome | Request may have landed; identical retry by `request_id` is required to discover the committed result |
 | `unavailable` | 503 | Quorum/replica unavailable; safe to retry |
 
@@ -121,6 +123,13 @@ differs must produce an explicit `IncompatibleServerError`, never silent
 degradation. Per-operation availability follows the conformance corpus —
 a server that lacks an operation returns `refused`, which the SDK reports
 verbatim.
+
+`GET /health` also returns `storage_node_id` on storage-capable Nodes —
+the identity `/v1/writers/routes` and `open_writer_session` name as a
+range `owner`. An SDK that sends batches owner-direct maps an owner to
+one of its *configured* endpoints by probing each endpoint's
+`storage_node_id`; an owner it cannot map is sent to any endpoint (the
+Node forwards). Never infer the mapping from names.
 
 `GET /health` also returns `limits` — the enforced transport bounds a
 client should negotiate against before a request hits a 4xx refusal:

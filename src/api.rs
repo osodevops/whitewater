@@ -901,6 +901,10 @@ struct HealthLimits {
 struct HealthResponse {
     status: &'static str,
     node_id: String,
+    /// The identity Writer routes name as a range `owner` — lets a client
+    /// map owners to the endpoints it was configured with, by identity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    storage_node_id: Option<String>,
     members: usize,
     protocol: HealthProtocol,
     limits: HealthLimits,
@@ -910,6 +914,10 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok",
         node_id: state.membership.local().node_id.clone(),
+        storage_node_id: state
+            .storage_node_id
+            .as_ref()
+            .map(|id| id.as_str().to_owned()),
         members: state.membership.members().await.len(),
         protocol: HealthProtocol { major: 1, minor: 0 },
         limits: HealthLimits {
@@ -20792,8 +20800,26 @@ impl From<AdminAuthError> for ApiError {
     }
 }
 
+/// Code for a refusal that crossed the Control Plane as text: the Raft
+/// result carries only `ControlError`'s message, whose prefix the control
+/// module owns.
+fn rejection_code(message: &str) -> Option<&'static str> {
+    if message.starts_with(crate::control::ALREADY_EXISTS_PREFIX) {
+        Some("resource.exists")
+    } else if message.starts_with(crate::control::NOT_FOUND_PREFIX) {
+        Some("resource.not_found")
+    } else {
+        None
+    }
+}
+
 impl From<ControlPlaneError> for ApiError {
     fn from(error: ControlPlaneError) -> Self {
+        let code = match &error {
+            ControlPlaneError::Control(control) => control.code(),
+            ControlPlaneError::Rejected(message) => rejection_code(message),
+            _ => None,
+        };
         Self {
             status: match error {
                 ControlPlaneError::Control(ref error) if error.is_client_error() => {
@@ -20807,7 +20833,7 @@ impl From<ControlPlaneError> for ApiError {
                 ControlPlaneError::Control(_) => StatusCode::INTERNAL_SERVER_ERROR,
             },
             message: error.to_string(),
-            code: None,
+            code,
         }
     }
 }
@@ -20820,8 +20846,8 @@ impl From<ControlError> for ApiError {
             } else {
                 StatusCode::INTERNAL_SERVER_ERROR
             },
+            code: error.code(),
             message: error.to_string(),
-            code: None,
         }
     }
 }
@@ -32675,5 +32701,39 @@ mod tests {
         .unwrap();
         assert_eq!(body.as_array().unwrap().len(), 2);
         let _ = app;
+    }
+}
+
+#[cfg(test)]
+mod error_code_tests {
+    use super::{rejection_code, ApiError};
+    use crate::control::ControlError;
+    use crate::control_plane::ControlPlaneError;
+
+    #[test]
+    fn already_exists_and_not_found_carry_machine_codes_on_every_path() {
+        let typed: ApiError = ControlError::AlreadyExists("Feed orders.events".to_owned()).into();
+        assert_eq!(typed.code, Some("resource.exists"));
+        let missing: ApiError = ControlError::NotFound("Reader x".to_owned()).into();
+        assert_eq!(missing.code, Some("resource.not_found"));
+        // A refusal replicated through Raft arrives as its message text.
+        let replicated = ControlError::AlreadyExists("Writer shop.ingest".to_owned()).to_string();
+        let through_plane: ApiError = ControlPlaneError::Rejected(replicated).into();
+        assert_eq!(through_plane.code, Some("resource.exists"));
+        let wrapped: ApiError =
+            ControlPlaneError::Control(ControlError::NotFound("Feed a.b".to_owned())).into();
+        assert_eq!(wrapped.code, Some("resource.not_found"));
+    }
+
+    #[test]
+    fn other_refusals_stay_uncoded() {
+        assert_eq!(rejection_code("operation is not allowed: nope"), None);
+        let syntax: ApiError = ControlError::Syntax("x".to_owned()).into();
+        assert_eq!(syntax.code, None);
+        // Text that merely mentions "exists" is not the refusal class.
+        assert_eq!(
+            rejection_code("Reader acknowledgement exists but mismatched"),
+            None
+        );
     }
 }

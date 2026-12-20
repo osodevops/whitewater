@@ -64,12 +64,19 @@ struct PersistentRaftData {
     vote: Option<Vote<ControlNodeId>>,
     state_machine: StateMachineMetadata,
     snapshot_index: u64,
+    /// Read from legacy files that inlined it but never written back: the
+    /// snapshot lives in its own sidecar so a log append rewrites only the
+    /// log and metadata, not the whole serialized catalog.
+    #[serde(default, skip_serializing)]
     current_snapshot: Option<PersistedSnapshot>,
 }
+
+const SNAPSHOT_SIDECAR_MAGIC: &[u8; 4] = b"WWS1";
 
 #[derive(Clone)]
 struct PersistentRaftStore {
     path: Arc<PathBuf>,
+    snapshot_path: Arc<PathBuf>,
     data: Arc<RwLock<PersistentRaftData>>,
     controller: Arc<ControlController>,
 }
@@ -80,33 +87,78 @@ impl PersistentRaftStore {
         controller: Arc<ControlController>,
     ) -> Result<Self, ControlPlaneError> {
         let path = path.into();
-        let data = if path.exists() {
+        let snapshot_path = path.with_extension("snapshot");
+        let mut data: PersistentRaftData = if path.exists() {
             serde_json::from_slice(&fs::read(&path)?)?
         } else {
             PersistentRaftData::default()
         };
-        Ok(Self {
+        let store = Self {
             path: Arc::new(path),
-            data: Arc::new(RwLock::new(data)),
+            snapshot_path: Arc::new(snapshot_path),
+            data: Arc::new(RwLock::new(PersistentRaftData::default())),
             controller,
-        })
+        };
+        match data.current_snapshot.as_ref() {
+            // Legacy layout: move the inlined snapshot into the sidecar
+            // before any metadata rewrite drops it from the main file.
+            Some(legacy) if !store.snapshot_path.exists() => store.persist_snapshot(legacy)?,
+            Some(_) => {}
+            None => data.current_snapshot = store.load_snapshot()?,
+        }
+        *store.data.try_write().expect("store is not shared yet") = data;
+        Ok(store)
     }
 
     fn persist(&self, data: &PersistentRaftData) -> Result<(), std::io::Error> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let bytes = serde_json::to_vec(data).map_err(std::io::Error::other)?;
-        let temporary = self.path.with_extension("tmp");
-        let mut file = File::create(&temporary)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        if self.path.exists() {
-            fs::remove_file(self.path.as_ref())?;
-        }
-        fs::rename(temporary, self.path.as_ref())?;
-        Ok(())
+        write_atomically(&self.path, &bytes)
     }
+
+    /// Sidecar layout: magic, big-endian meta length, JSON meta, raw bytes.
+    fn persist_snapshot(&self, snapshot: &PersistedSnapshot) -> Result<(), std::io::Error> {
+        let meta = serde_json::to_vec(&snapshot.meta).map_err(std::io::Error::other)?;
+        let mut bytes = Vec::with_capacity(8 + meta.len() + snapshot.data.len());
+        bytes.extend_from_slice(SNAPSHOT_SIDECAR_MAGIC);
+        bytes.extend_from_slice(&(meta.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&meta);
+        bytes.extend_from_slice(&snapshot.data);
+        write_atomically(&self.snapshot_path, &bytes)
+    }
+
+    fn load_snapshot(&self) -> Result<Option<PersistedSnapshot>, std::io::Error> {
+        if !self.snapshot_path.exists() {
+            return Ok(None);
+        }
+        let bytes = fs::read(self.snapshot_path.as_ref())?;
+        let corrupt = || std::io::Error::other("corrupt Control Plane snapshot sidecar");
+        if bytes.len() < 8 || &bytes[..4] != SNAPSHOT_SIDECAR_MAGIC {
+            return Err(corrupt());
+        }
+        let meta_len = u32::from_be_bytes(bytes[4..8].try_into().expect("four bytes")) as usize;
+        let meta_end = 8usize
+            .checked_add(meta_len)
+            .filter(|end| *end <= bytes.len());
+        let meta_end = meta_end.ok_or_else(corrupt)?;
+        let meta = serde_json::from_slice(&bytes[8..meta_end]).map_err(std::io::Error::other)?;
+        Ok(Some(PersistedSnapshot {
+            meta,
+            data: bytes[meta_end..].to_vec(),
+        }))
+    }
+}
+
+/// Temp + fsync + rename. `fs::rename` replaces the target atomically on
+/// every supported platform, so a crash never leaves the file missing.
+fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let temporary = path.with_extension("tmp");
+    let mut file = File::create(&temporary)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(temporary, path)
 }
 
 impl RaftLogReader<ControlTypeConfig> for PersistentRaftStore {
@@ -157,10 +209,13 @@ impl RaftSnapshotBuilder<ControlTypeConfig> for PersistentRaftStore {
             last_membership: data.state_machine.last_membership.clone(),
             snapshot_id,
         };
-        data.current_snapshot = Some(PersistedSnapshot {
+        let snapshot = PersistedSnapshot {
             meta: meta.clone(),
             data: snapshot_data.clone(),
-        });
+        };
+        self.persist_snapshot(&snapshot)
+            .map_err(|error| StorageIOError::write_snapshot(Some(meta.signature()), &error))?;
+        data.current_snapshot = Some(snapshot);
         self.persist(&data)
             .map_err(|error| StorageIOError::write_state_machine(&error))?;
         Ok(Snapshot {
@@ -343,10 +398,13 @@ impl RaftStorage<ControlTypeConfig> for PersistentRaftStore {
         let mut data = self.data.write().await;
         data.state_machine.last_applied_log = snapshot_data.last_applied_log;
         data.state_machine.last_membership = snapshot_data.last_membership;
-        data.current_snapshot = Some(PersistedSnapshot {
+        let snapshot = PersistedSnapshot {
             meta: meta.clone(),
             data: bytes,
-        });
+        };
+        self.persist_snapshot(&snapshot)
+            .map_err(|error| StorageIOError::write_snapshot(Some(meta.signature()), &error))?;
+        data.current_snapshot = Some(snapshot);
         Ok(self
             .persist(&data)
             .map_err(|error| StorageIOError::write_state_machine(&error))?)
@@ -1185,6 +1243,122 @@ mod tests {
     use openraft::BasicNode;
 
     use super::{internal_peer_url, ControlNetworkFactory};
+
+    fn raft_test_store(dir: &tempfile::TempDir) -> super::PersistentRaftStore {
+        let controller = Arc::new(
+            crate::control::ControlController::open(
+                dir.path().join("catalog.json"),
+                Arc::new(crate::storage::FileLogStore::open(dir.path().join("data")).unwrap()),
+            )
+            .unwrap(),
+        );
+        super::PersistentRaftStore::open(dir.path().join("raft.json"), controller).unwrap()
+    }
+
+    fn blank_entry(index: u64) -> openraft::Entry<super::ControlTypeConfig> {
+        openraft::Entry {
+            log_id: openraft::LogId::new(openraft::CommittedLeaderId::new(1, 1), index),
+            payload: openraft::EntryPayload::Blank,
+        }
+    }
+
+    #[tokio::test]
+    async fn log_appends_leave_the_snapshot_in_its_sidecar() {
+        use openraft::{RaftSnapshotBuilder, RaftStorage};
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut store = raft_test_store(&dir);
+        let built = store.build_snapshot().await.unwrap();
+        let snapshot_len = std::fs::metadata(dir.path().join("raft.snapshot"))
+            .unwrap()
+            .len();
+        store
+            .append_to_log(vec![blank_entry(1), blank_entry(2)])
+            .await
+            .unwrap();
+
+        let main = std::fs::read_to_string(dir.path().join("raft.json")).unwrap();
+        assert!(
+            !main.contains("current_snapshot"),
+            "main file must not inline the snapshot"
+        );
+        assert!(snapshot_len > 8);
+
+        drop(store);
+        let mut reopened = raft_test_store(&dir);
+        let restored = reopened
+            .get_current_snapshot()
+            .await
+            .unwrap()
+            .expect("snapshot");
+        assert_eq!(restored.meta, built.meta);
+        assert_eq!(restored.snapshot.into_inner(), built.snapshot.into_inner());
+        let log = openraft::RaftLogReader::try_get_log_entries(&mut reopened, 1..3)
+            .await
+            .unwrap();
+        assert_eq!(log.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn legacy_inlined_snapshot_migrates_to_the_sidecar_without_loss() {
+        use openraft::RaftStorage;
+        let dir = tempfile::TempDir::new().unwrap();
+        let meta = openraft::SnapshotMeta {
+            last_log_id: Some(openraft::LogId::new(
+                openraft::CommittedLeaderId::new(1, 1),
+                7,
+            )),
+            last_membership: Default::default(),
+            snapshot_id: "1-7-1".to_owned(),
+        };
+        let legacy = super::PersistedSnapshot {
+            meta: meta.clone(),
+            data: b"catalog-bytes".to_vec(),
+        };
+        let mut value = serde_json::to_value(super::PersistentRaftData::default()).unwrap();
+        value["current_snapshot"] = serde_json::to_value(&legacy).unwrap();
+        std::fs::write(
+            dir.path().join("raft.json"),
+            serde_json::to_vec(&value).unwrap(),
+        )
+        .unwrap();
+
+        let mut store = raft_test_store(&dir);
+        assert!(
+            dir.path().join("raft.snapshot").exists(),
+            "open must migrate the snapshot"
+        );
+        // A metadata rewrite drops the inline copy; the sidecar keeps it.
+        store.append_to_log(vec![blank_entry(8)]).await.unwrap();
+        drop(store);
+        let mut reopened = raft_test_store(&dir);
+        let restored = reopened
+            .get_current_snapshot()
+            .await
+            .unwrap()
+            .expect("snapshot");
+        assert_eq!(restored.meta, meta);
+        assert_eq!(restored.snapshot.into_inner(), b"catalog-bytes".to_vec());
+    }
+
+    #[test]
+    fn corrupt_snapshot_sidecar_fails_closed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("raft.snapshot"),
+            b"WWS1\xff\xff\xff\xffshort",
+        )
+        .unwrap();
+        let controller = Arc::new(
+            crate::control::ControlController::open(
+                dir.path().join("catalog.json"),
+                Arc::new(crate::storage::FileLogStore::open(dir.path().join("data")).unwrap()),
+            )
+            .unwrap(),
+        );
+        assert!(
+            super::PersistentRaftStore::open(dir.path().join("raft.json"), controller).is_err()
+        );
+    }
 
     #[test]
     fn internal_peer_url_keeps_fully_schemed_endpoints_verbatim() {
