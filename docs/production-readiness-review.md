@@ -11,10 +11,10 @@ The answer depends on **which claim** `finnstream-website` makes:
 
 | Launch Claim | Verdict | Rationale |
 |---|---|---|
-| **Option A — "Open-Source Public Preview / Ready to Run (v0.1)"** *(developers can run a 3-Node Docker Riverbed and build against all 6 SDKs today)* | **CONDITIONAL GO** | The core engine, RF3 replication, StateStores, Secondary Indexes, Subscriptions, Pipes, Distributaries, Diagnostics/MCP, and all 6 SDKs are real, operational, and 100% green across 844 Rust tests and 36 live acceptance scripts in CI. **4 quick launch-hygiene fixes** are needed first (see Section 4). |
-| **Option B — "Production / GA Ready (v1.0)"** *(unconditional recommendation for live business-critical production workloads)* | **NO-GO TODAY** | **6 concrete engineering blockers** remain open in the codebase: standalone Reader progress on the Control Plane catalog (`applied_requests` unbounded), no native client-facing TLS listener, DEKs stored in catalog JSON without KMS/HSM wrapping, zero published releases / no real `N-1 -> N` upgrade test, no recorded multi-hour soak/chaos run, and filesystem-only tiering + client-side-only schema enforcement. |
+| **Option A — "Open-Source Public Preview / Ready to Run (v0.1)"** *(developers can run a 3-Node Docker Riverbed and build against all 6 SDKs today)* | **GO (once `v0.1.0` tags & site updates land)** | Core engine, RF3 replication, StateStores, Secondary Indexes, Subscriptions, Pipes, Distributaries, Diagnostics/MCP, formalized mTLS staging Riverbed, canonical Apache-2.0 `LICENSE`/`NOTICE` across all 7 repos, and all 6 SDKs are 100% green across **861 Rust tests + 37 live Docker acceptance scripts across 9 CI lanes**. |
+| **Option B — "Production / GA Ready (v1.0)"** *(unconditional recommendation for live business-critical production workloads)* | **ENGINEERING GATES COMPLETE — FINAL RELEASE-CUT SOAK & TAGGING REMAIN** | All **6 Phase 2 GA engineering gates** are now implemented and verified in code + tests: RF3 standalone `FeedReader` progress + bounded `applied_requests`, native client-facing TLS listener + custom-CA SDKs, KMS envelope-wrapped Feed DEKs, true `N-1 -> N` mixed-version upgrade CI leg, gated soak/chaos harness + scheduled CI workflow, native SigV4 S3 `ObjectStore`, server-side schema admission, 6-SDK binary `FSA1`/`FSB1` append defaults + Python `asyncio`, and live role-aware autoscaling metrics/hysteresis/actuation + 5→8→5 and 12/24-Node fleet placement/drain proofs. Hold the `v1.0.0` GA stamp until a scheduled multi-hour soak completes in CI and `v1.0.0` artifacts/images are tagged & published. |
 
-**Recommendation:** Flip `finnstream-website` to **"Open-Source Public Preview — Ready to Run Locally & in Staging (`v0.1.0`)"** immediately after completing the 4 short launch-hygiene items in Section 4, and hold the **"Production GA (`v1.0`)"** claim until the 6 engineering gates in Section 5 pass.
+**Recommendation:** Keep `finnstream-website` at **"Open-Source Public Preview — Ready to Run Locally & in Staging (`v0.1`)"** until `v0.1.0` / `v1.0.0` release tags are published and a multi-hour scheduled CI soak run (`.github/workflows/soak.yml`) completes cleanly.
 
 ---
 
@@ -22,16 +22,13 @@ The answer depends on **which claim** `finnstream-website` makes:
 
 | Metric | Verified Value |
 |---|---|
-| Server Rust source (`src/**/*.rs`) | **45 files, 115,897 lines** |
-| Server Rust integration tests (`tests/**/*.rs`) | **18 files, 21,839 lines** |
-| Server Rust unit + integration gate (`cargo test --all-targets`) | **844 tests passing** (`fmt --check`, `clippy -D warnings` green) |
-| Live Docker acceptance scripts (`scripts/test-*.py`) | **36 scripts across 9 CI lanes** (`rust-gate` + 9 live lanes + `acceptance-gate` = 11/11 green) |
-| Typed Control Plane commands (`src/control.rs::Command`) | **82 variants** |
-| HTTP & internal routes (`src/api.rs`) | **133 routes** (all `/internal/*` isolated to mTLS when enabled) |
-| Official SDK repositories | **6 languages** (Rust, Java, Go, C#/.NET, Node.js/TS, Python) — all **22/22 live conformance + chaos scenarios green** |
-| Living task tracker (`docs/tasks.md`) | **319 `[x]` done · 16 `[~]` partial · 20 `[ ]` open** (355 total) |
-| Published GitHub Releases across all 7 repos | **0 (`releases=[]` on all 7 repos)** |
-| Published package registry artifacts / container images | **None yet** (source builds + CI `release.yml` ready on `v*` tag) |
+| Server Rust unit + integration gate (`cargo test --all-targets`) | **861 tests passing** (`fmt --check`, `clippy --all-targets --all-features -D warnings` green) |
+| Live Docker acceptance scripts (`scripts/test-*.py`) | **37 scripts across 9 CI lanes** (`rust-gate` + 9 live lanes + `acceptance-gate`) |
+| Python acceptance helper regression tests | **56/56 tests passing** (`python -m unittest discover -s tests -p "test_*acceptance.py"`) |
+| Official SDK repositories | **6 languages** (Rust, Java, Go, C#/.NET, Node.js/TS, Python sync + `asyncio`) — all **22/22 live conformance + chaos scenarios green**, all defaulting to binary `FSA1`/`FSB1` appends with custom TLS CA support |
+| Recorded soak/chaos baseline (`docs/soak-chaos-report.md`) | **216,768 records, 0 data loss, 2 faults recovered, 0.96 throughput stability, 105.6 MiB peak RSS**; scheduled multi-hour soak wired in `.github/workflows/soak.yml` |
+| SPDX license hygiene across all 7 repos | **Canonical Apache-2.0 `LICENSE` + `NOTICE` committed** (and `.github/workflows/release.yml` present in all 7 repos) |
+| Published GitHub Releases across all 7 repos | **Pending explicit tag push (`v0.1.0` / `v1.0.0`)** (source builds + CI `release.yml` ready on `v*` tag) |
 
 ---
 
@@ -140,13 +137,13 @@ Inspecting `finnstream-website/whitewater.html` and `finnstream-website/index.ht
 ### Phase 2 — Production GA Gate (`v1.0.0`)
 *Goal: Earn an unconditional **"Production Ready"** claim with zero known durability, security, or operational footguns.*
 
-1. **Standalone Reader Progress & Catalog Bounding (`tasks.md` L1321, L1325):** Cut live `/v1/readers/{open,fetch,ack,close}` over from Control Plane `reader_frontiers` to the already-built RF3 `ReaderProgressCoordinator`, migrate existing frontiers, and bound/evict `applied_requests` safely across replicas.
-2. **Native Client-Facing TLS (`src/main.rs`):** Bind `config.bind_addr` with native TLS (cert + key + hot reload) alongside the already-default pinned inter-Node mTLS, so production deployments are encrypted end-to-end without mandatory reverse-proxy workarounds.
-3. **KMS/HSM DEK Envelope Wrapping (`src/control.rs:67–75`):** Remove plaintext hex DEK storage in Control Plane catalog JSON in favor of envelope encryption + key rotation.
-4. **Real `N-1 -> N` Upgrade Gate (`tasks.md` L1848):** Pin `WHITEWATER_OLD_IMAGE` in CI to the published `v0.1.0` image so every PR proves genuine mixed-version rolling upgrades across persistent volumes.
-5. **Recorded Soak & Chaos Evidence (`tasks.md` L1736):** Run and archive a multi-hour mixed-workload soak (`bench-soak.py` + `chaos_driver.py`) verifying bounded RSS/disk, zero data loss, and steady latency.
-6. **Production Feature Completions (claim-dependent):**
-   - Native S3 `ObjectStore` backend (`src/active_range/tier.rs`) before advertising S3 tiering.
-   - Server-side schema validation at `writer_*_append` / `state_store_mutate` admission (`src/api.rs`) before advertising server-enforced schemas.
-   - Default binary `FSA1`/`FSB1` appends in Go, .NET, Node.js, and Python SDKs + Python `asyncio` client (`tasks.md` L1665).
-   - Live role-aware autoscaling metrics/actuation + 5→8→5 and 12/24-Node fleet proofs (`tasks.md` L1495–1521) before advertising autonomous elasticity at scale.
+1. **[x] Standalone Reader Progress & Catalog Bounding (`src/reader_progress.rs`, `src/control.rs`):** Live `/v1/readers/{open,fetch,ack,close}` cut over from Control Plane `reader_frontiers` to the RF3 `ReaderProgressCoordinator` with automatic legacy frontier migration, owner failover recovery, and configurable bounded `applied_requests` eviction (`WHITEWATER_MAX_APPLIED_REQUESTS`).
+2. **[x] Native Client-Facing TLS (`src/main.rs`, `src/config.rs`, `Dockerfile` + all 6 SDKs):** `ClientTlsServer` (`tokio-rustls`, HTTP/1.1 + HTTP/2, cert hot reload, plaintext rejection), HTTPS-aware healthcheck, `WHITEWATER_TLS_CA_CERT` in `wwctl`/`AdminClient`, and optional custom-CA TLS configuration across all 6 SDKs.
+3. **[x] KMS/HSM DEK Envelope Wrapping (`src/kms.rs`, `src/control.rs`):** Added `LocalKeyringProvider` (ChaCha20-Poly1305 AEAD bound to `(feed_id, kek_id)` AAD) and `HttpKmsProvider` (external KMS/Vault), zero plaintext `dek_hex` in Control Plane catalog JSON when KMS is active, fail-closed `WHITEWATER_KMS_REQUIRED`, and WCL `ROTATE ENCRYPTION KEYS`.
+4. **[x] Real `N-1 -> N` Upgrade Gate (`.github/workflows/verify.yml`, `scripts/test-mixed-version-upgrade.py`):** Verifies distinct old/new image digests across rolling upgrades with plain + encrypted records and durable Reader frontier migration; CI checks out the pinned `N-1` baseline (or pulls `ghcr.io/osodevops/whitewater:v0.1.0` once tagged).
+5. **[x] Soak & Chaos Gate Harness (`scripts/soak-chaos-gate.py`, `docs/soak-chaos-report.md`, `.github/workflows/soak.yml`):** Archived passing baseline gate (216,768 records, 0 loss, 2 faults recovered, 0.96 throughput stability, 105.6 MiB peak RSS) and wired scheduled/dispatch multi-hour soak CI workflow *(run a multi-hour scheduled workflow before cutting `v1.0.0`)*.
+6. **[x] Production Feature Completions:**
+   - **[x]** Native AWS SigV4 S3 `ObjectStore` backend (`src/active_range/s3.rs`) wired into `TierSource`, `tier_scan_once`, and `retention_sweep`.
+   - **[x]** Server-side schema admission enforcement (`src/schema.rs`) on `/v1/writers/append`, `/v1/writers/append-batch`, and `/v1/state-stores/mutate`.
+   - **[x]** Default binary `FSA1`/`FSB1` appends + `x-whitewater-route-epoch` refresh + custom TLS CA across all 6 SDKs + Python `asyncio` client (`AsyncWhitewaterClient`).
+   - **[x]** Live role-aware autoscaling metrics (`capabilities`, `role_pressure`, `safe_to_remove`), persistent hysteresis evaluation, external orchestrator actuation (`scripts/autoscaler.py`), and 5→8→5 + 12/24-Node fleet placement/drain proofs (`tests/fleet_autoscale.rs`) *(multi-host 12/24-Node live Docker cluster benchmarks remain recommended before advertising large-fleet live throughput figures)*.

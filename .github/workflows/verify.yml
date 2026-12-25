@@ -41,6 +41,8 @@ jobs:
       MANY_READERS_OWNER_RECOVERY_TIMEOUT: "360"
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ matrix.lane == 'mixed-version' && 0 || 1 }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -86,6 +88,9 @@ jobs:
         run: python scripts/run-acceptance.py
         env:
           WHITEWATER_ACCEPTANCE_LANE: ${{ matrix.lane }}
+          WHITEWATER_OLD_IMAGE: ${{ matrix.lane == 'mixed-version' && 'ghcr.io/osodevops/whitewater:latest' || '' }}
+          WHITEWATER_OLD_REF: ${{ matrix.lane == 'mixed-version' && '835f88a' || '' }}
+          WHITEWATER_REQUIRE_DISTINCT_OLD: ${{ matrix.lane == 'mixed-version' && '1' || '0' }}
           # Sibling SDK checkouts for the sdk-languages leg (nested paths —
           # the gate resolves each via its WHITEWATER_<LANG>_DIR override).
           WHITEWATER_GO_DIR: ${{ github.workspace }}/whitewater-go

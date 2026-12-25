@@ -268,8 +268,7 @@ impl TierSource {
 
     /// Test seam: serve fetches from an injected backend so single-flight
     /// and verification behavior are observable without a directory root.
-    #[cfg(test)]
-    pub(crate) fn with_store(store: Arc<dyn ObjectStore>, remote_cache_bytes: u64) -> Self {
+    pub fn with_store(store: Arc<dyn ObjectStore>, remote_cache_bytes: u64) -> Self {
         Self {
             object_root: None,
             store: Mutex::new(Some(store)),

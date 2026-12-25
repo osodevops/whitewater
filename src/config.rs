@@ -8,7 +8,10 @@ use std::{
 
 use anyhow::{Context, Result};
 
-use crate::{active_range::StorageNodeId, node::NodeCapabilities};
+use crate::{
+    active_range::{s3::S3ObjectStoreConfig, StorageNodeId},
+    node::NodeCapabilities,
+};
 
 /// How the inter-Node plane authenticates and encrypts. `mtls` (the
 /// default) requires the full `WHITEWATER_SUBSCRIPTION_MTLS_*` certificate
@@ -21,6 +24,26 @@ use crate::{active_range::StorageNodeId, node::NodeCapabilities};
 pub enum InternalTransport {
     Mtls,
     Insecure,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KmsConfig {
+    LocalKeyringFile(PathBuf),
+    LocalKeyringInline(String),
+    Http {
+        endpoint: String,
+        key_id: String,
+        token: Option<String>,
+        ca_path: Option<PathBuf>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct ClientTlsConfig {
+    pub cert_path: PathBuf,
+    pub key_path: PathBuf,
+    pub ca_path: Option<PathBuf>,
+    pub reload_interval: Duration,
 }
 
 #[derive(Clone, Debug)]
@@ -77,6 +100,9 @@ pub struct NodeConfig {
     /// placement may target it (`WHITEWATER_STORAGE_MIN_DISK_FREE_BYTES`,
     /// default 0 = disabled). Same shared-config requirement.
     pub min_disk_free_bytes: u64,
+    pub client_tls: Option<ClientTlsConfig>,
+    pub kms: Option<KmsConfig>,
+    pub kms_required: bool,
     pub subscription_mtls: Option<SubscriptionMtlsConfig>,
     /// Inter-Node transport posture (`WHITEWATER_INTERNAL_TRANSPORT`).
     /// Defaults to `InternalTransport::Mtls`, which refuses to boot
@@ -88,6 +114,7 @@ pub struct NodeConfig {
     /// the filesystem implementation used by development and test
     /// topologies treats this as a shared or per-Node directory.
     pub object_store_dir: Option<PathBuf>,
+    pub object_store_s3: Option<S3ObjectStoreConfig>,
     /// How often the tiering pass scans for newly sealed segments
     /// (`WHITEWATER_TIER_SCAN_MS`, default 5m).
     pub tier_scan_interval: Duration,
@@ -122,8 +149,24 @@ impl NodeConfig {
         let node_id = env::var("WHITEWATER_NODE_ID")
             .or_else(|_| env::var("HOSTNAME"))
             .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string());
-        let advertise_url = env::var("WHITEWATER_ADVERTISE_URL")
-            .unwrap_or_else(|_| format!("http://{}:{}", discover_local_ip(), bind_addr.port()));
+        let client_tls = parse_client_tls(
+            env::var("WHITEWATER_CLIENT_TLS_CERT").ok(),
+            env::var("WHITEWATER_CLIENT_TLS_KEY").ok(),
+            env::var("WHITEWATER_CLIENT_TLS_CA").ok(),
+            env::var("WHITEWATER_CLIENT_TLS_RELOAD_MS").ok(),
+        )?;
+        let advertise_scheme = if client_tls.is_some() {
+            "https"
+        } else {
+            "http"
+        };
+        let advertise_url = env::var("WHITEWATER_ADVERTISE_URL").unwrap_or_else(|_| {
+            format!(
+                "{advertise_scheme}://{}:{}",
+                discover_local_ip(),
+                bind_addr.port()
+            )
+        });
         let seeds = env::var("WHITEWATER_SEEDS")
             .unwrap_or_default()
             .split(',')
@@ -190,6 +233,10 @@ impl NodeConfig {
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
             .map(PathBuf::from);
+        let object_store_s3 = parse_s3_object_store_config()?;
+        if object_store_dir.is_some() && object_store_s3.is_some() {
+            anyhow::bail!("configure either WHITEWATER_OBJECT_STORE_DIR or WHITEWATER_OBJECT_STORE_S3_BUCKET, not both");
+        }
         let tier_scan_interval =
             Duration::from_millis(parse_env("WHITEWATER_TIER_SCAN_MS", 300_000)?);
         let max_segment_bytes = parse_env("WHITEWATER_MAX_SEGMENT_BYTES", 1024 * 1024 * 1024)?;
@@ -253,6 +300,18 @@ impl NodeConfig {
         {
             anyhow::bail!("Subscription mTLS listener must not share the public HTTP bind address");
         }
+        let kms = parse_kms_config(
+            env::var("WHITEWATER_KMS_KEYRING_FILE").ok(),
+            env::var("WHITEWATER_KMS_KEYS").ok(),
+            env::var("WHITEWATER_KMS_HTTP_ENDPOINT").ok(),
+            env::var("WHITEWATER_KMS_KEY_ID").ok(),
+            env::var("WHITEWATER_KMS_HTTP_TOKEN").ok(),
+            env::var("WHITEWATER_KMS_HTTP_CA").ok(),
+        )?;
+        let kms_required = parse_bool_env(env::var("WHITEWATER_KMS_REQUIRED").ok())?;
+        if kms_required && kms.is_none() {
+            anyhow::bail!("WHITEWATER_KMS_REQUIRED=true requires WHITEWATER_KMS_KEYRING_FILE, WHITEWATER_KMS_KEYS, or WHITEWATER_KMS_HTTP_ENDPOINT");
+        }
         let internal_transport =
             parse_internal_transport(env::var("WHITEWATER_INTERNAL_TRANSPORT").ok())?;
         validate_internal_transport(internal_transport, subscription_mtls.as_ref())?;
@@ -277,14 +336,164 @@ impl NodeConfig {
             capacity_report_interval,
             capacity_report_max_age,
             min_disk_free_bytes,
+            client_tls,
+            kms,
+            kms_required,
             subscription_mtls,
             internal_transport,
             object_store_dir,
+            object_store_s3,
             tier_scan_interval,
             max_segment_bytes,
             remote_cache_bytes,
             range_sync_interval,
         })
+    }
+}
+
+fn parse_s3_object_store_config() -> Result<Option<S3ObjectStoreConfig>> {
+    let clean = |name: &str| {
+        env::var(name)
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    let Some(bucket) = clean("WHITEWATER_OBJECT_STORE_S3_BUCKET") else {
+        return Ok(None);
+    };
+    let region = clean("WHITEWATER_OBJECT_STORE_S3_REGION")
+        .or_else(|| clean("AWS_REGION"))
+        .or_else(|| clean("AWS_DEFAULT_REGION"))
+        .unwrap_or_else(|| "us-east-1".to_owned());
+    let endpoint = clean("WHITEWATER_OBJECT_STORE_S3_ENDPOINT");
+    let prefix = clean("WHITEWATER_OBJECT_STORE_S3_PREFIX").unwrap_or_default();
+    let path_style = match clean("WHITEWATER_OBJECT_STORE_S3_PATH_STYLE") {
+        Some(raw) => parse_bool_env(Some(raw))?,
+        None => endpoint.is_some(),
+    };
+    let access_key_id = clean("WHITEWATER_OBJECT_STORE_S3_ACCESS_KEY_ID")
+        .or_else(|| clean("AWS_ACCESS_KEY_ID"))
+        .ok_or_else(|| anyhow::anyhow!("S3 bucket requires ACCESS_KEY_ID"))?;
+    let secret_access_key = clean("WHITEWATER_OBJECT_STORE_S3_SECRET_ACCESS_KEY")
+        .or_else(|| clean("AWS_SECRET_ACCESS_KEY"))
+        .ok_or_else(|| anyhow::anyhow!("S3 bucket requires SECRET_ACCESS_KEY"))?;
+    let session_token =
+        clean("WHITEWATER_OBJECT_STORE_S3_SESSION_TOKEN").or_else(|| clean("AWS_SESSION_TOKEN"));
+    let ca_pem = match clean("WHITEWATER_OBJECT_STORE_S3_CA_CERT") {
+        Some(p) => Some(std::fs::read(&p).with_context(|| format!("failed to read S3 CA {p}"))?),
+        None => None,
+    };
+    Ok(Some(S3ObjectStoreConfig {
+        bucket,
+        region,
+        endpoint,
+        prefix,
+        path_style,
+        access_key_id,
+        secret_access_key,
+        session_token,
+        ca_pem,
+    }))
+}
+
+fn parse_bool_env(raw: Option<String>) -> Result<bool> {
+    match raw
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+        .as_deref()
+    {
+        None | Some("0" | "false" | "no") => Ok(false),
+        Some("1" | "true" | "yes") => Ok(true),
+        Some(other) => anyhow::bail!("expected boolean env value, got {other:?}"),
+    }
+}
+
+fn parse_kms_config(
+    keyring_file: Option<String>,
+    inline_keys: Option<String>,
+    http_endpoint: Option<String>,
+    http_key_id: Option<String>,
+    http_token: Option<String>,
+    http_ca: Option<String>,
+) -> Result<Option<KmsConfig>> {
+    let clean = |v: Option<String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let keyring_file = clean(keyring_file);
+    let inline_keys = clean(inline_keys);
+    let http_endpoint = clean(http_endpoint);
+    let http_key_id = clean(http_key_id);
+    let http_token = clean(http_token);
+    let http_ca = clean(http_ca).map(PathBuf::from);
+    let configured = [
+        keyring_file.is_some(),
+        inline_keys.is_some(),
+        http_endpoint.is_some(),
+    ]
+    .into_iter()
+    .filter(|b| *b)
+    .count();
+    if configured > 1 {
+        anyhow::bail!("configure only one KMS backend (WHITEWATER_KMS_KEYRING_FILE, WHITEWATER_KMS_KEYS, or WHITEWATER_KMS_HTTP_ENDPOINT)");
+    }
+    if let Some(path) = keyring_file {
+        return Ok(Some(KmsConfig::LocalKeyringFile(PathBuf::from(path))));
+    }
+    if let Some(spec) = inline_keys {
+        return Ok(Some(KmsConfig::LocalKeyringInline(spec)));
+    }
+    if let Some(endpoint) = http_endpoint {
+        let key_id = http_key_id.ok_or_else(|| {
+            anyhow::anyhow!("WHITEWATER_KMS_HTTP_ENDPOINT requires WHITEWATER_KMS_KEY_ID")
+        })?;
+        return Ok(Some(KmsConfig::Http {
+            endpoint,
+            key_id,
+            token: http_token,
+            ca_path: http_ca,
+        }));
+    }
+    if http_key_id.is_some() || http_token.is_some() || http_ca.is_some() {
+        anyhow::bail!("WHITEWATER_KMS_KEY_ID/TOKEN/CA require WHITEWATER_KMS_HTTP_ENDPOINT");
+    }
+    Ok(None)
+}
+
+fn parse_client_tls(
+    cert: Option<String>,
+    key: Option<String>,
+    ca: Option<String>,
+    reload_ms: Option<String>,
+) -> Result<Option<ClientTlsConfig>> {
+    let cert = cert.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    let key = key.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    let ca = ca
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let reload_ms: u64 = match reload_ms
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+    {
+        Some(raw) => raw
+            .parse()
+            .context("WHITEWATER_CLIENT_TLS_RELOAD_MS must be an unsigned integer")?,
+        None => 30_000,
+    };
+    match (cert, key) {
+        (Some(cert), Some(key)) => Ok(Some(ClientTlsConfig {
+            cert_path: PathBuf::from(cert),
+            key_path: PathBuf::from(key),
+            ca_path: ca,
+            reload_interval: Duration::from_millis(reload_ms),
+        })),
+        (None, None) => {
+            if ca.is_some() {
+                anyhow::bail!("WHITEWATER_CLIENT_TLS_CA requires WHITEWATER_CLIENT_TLS_CERT and WHITEWATER_CLIENT_TLS_KEY");
+            }
+            Ok(None)
+        }
+        _ => anyhow::bail!(
+            "WHITEWATER_CLIENT_TLS_CERT and WHITEWATER_CLIENT_TLS_KEY must be configured together"
+        ),
     }
 }
 
@@ -740,5 +949,32 @@ mod tests {
         assert!(parse_peer_endpoints("control-1@http://control-1:7271").is_err());
         assert!(parse_peer_endpoints("control-1@https://control-2:7271").is_err());
         assert!(parse_peer_endpoints("").is_err());
+    }
+
+    #[test]
+    fn client_tls_config_validates_pairs_and_reload_interval() {
+        assert!(parse_client_tls(None, None, None, None).unwrap().is_none());
+        assert!(parse_client_tls(Some("cert.pem".into()), None, None, None).is_err());
+        assert!(parse_client_tls(None, Some("key.pem".into()), None, None).is_err());
+        assert!(parse_client_tls(None, None, Some("ca.pem".into()), None).is_err());
+        assert!(parse_client_tls(
+            Some("cert.pem".into()),
+            Some("key.pem".into()),
+            None,
+            Some("bad".into())
+        )
+        .is_err());
+        let cfg = parse_client_tls(
+            Some("cert.pem".into()),
+            Some("key.pem".into()),
+            Some("ca.pem".into()),
+            Some("5000".into()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(cfg.cert_path, PathBuf::from("cert.pem"));
+        assert_eq!(cfg.key_path, PathBuf::from("key.pem"));
+        assert_eq!(cfg.ca_path, Some(PathBuf::from("ca.pem")));
+        assert_eq!(cfg.reload_interval, Duration::from_millis(5000));
     }
 }

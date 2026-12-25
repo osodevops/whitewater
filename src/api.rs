@@ -50,7 +50,7 @@ use crate::{
     admin::{AdminAuthError, AdminAuthenticator, CommandBatchRequest, WclRequest},
     autoscale::{AutoscaleController, AutoscalePolicy, ScaleDecision},
     codec::{decode_record, MAX_FRAME_BYTES},
-    config::SubscriptionMtlsConfig,
+    config::{ClientTlsConfig, SubscriptionMtlsConfig},
     control::{
         commit_proof_request_id, ControlController, ControlError, PermissionAction,
         RangeCommitProof, RangeMergePlan, RangeMovePlan, RangeMoveStage, RangeOwnerMovePlan,
@@ -148,6 +148,163 @@ impl InternalMtlsMaterial {
             .identity(reqwest::Identity::from_pem(&self.identity_pem)?)
             .no_proxy()
             .build()
+    }
+}
+
+#[derive(Clone)]
+pub struct ClientTlsServer {
+    cert_path: std::path::PathBuf,
+    key_path: std::path::PathBuf,
+    reload_interval: Duration,
+    acceptor: Arc<std::sync::RwLock<tokio_rustls::TlsAcceptor>>,
+    loaded_digest: Arc<std::sync::RwLock<[u8; 32]>>,
+}
+
+impl ClientTlsServer {
+    pub async fn from_config(config: &ClientTlsConfig) -> anyhow::Result<Self> {
+        let (acceptor, digest) = Self::build_acceptor(&config.cert_path, &config.key_path).await?;
+        Ok(Self {
+            cert_path: config.cert_path.clone(),
+            key_path: config.key_path.clone(),
+            reload_interval: config.reload_interval,
+            acceptor: Arc::new(std::sync::RwLock::new(acceptor)),
+            loaded_digest: Arc::new(std::sync::RwLock::new(digest)),
+        })
+    }
+
+    async fn build_acceptor(
+        cert_path: &std::path::Path,
+        key_path: &std::path::Path,
+    ) -> anyhow::Result<(tokio_rustls::TlsAcceptor, [u8; 32])> {
+        use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+        let mut files = Vec::with_capacity(2);
+        for path in [cert_path, key_path] {
+            if tokio::fs::metadata(path).await?.len() > 1024 * 1024 {
+                anyhow::bail!("Client TLS certificate material exceeds the 1 MiB limit");
+            }
+            files.push(tokio::fs::read(path).await?);
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&(files[0].len() as u64).to_le_bytes());
+        hasher.update(&files[0]);
+        hasher.update(&(files[1].len() as u64).to_le_bytes());
+        hasher.update(&files[1]);
+        let digest = *hasher.finalize().as_bytes();
+        let certs = CertificateDer::pem_slice_iter(&files[0]).collect::<Result<Vec<_>, _>>()?;
+        if certs.is_empty() {
+            anyhow::bail!("Client TLS certificate chain is empty");
+        }
+        let key = PrivateKeyDer::from_pem_slice(&files[1])?;
+        let mut server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)?;
+        server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        Ok((
+            tokio_rustls::TlsAcceptor::from(Arc::new(server_config)),
+            digest,
+        ))
+    }
+
+    pub async fn reload(&self) -> anyhow::Result<bool> {
+        let (acceptor, digest) = Self::build_acceptor(&self.cert_path, &self.key_path).await?;
+        let unchanged = self
+            .loaded_digest
+            .read()
+            .map(|g| *g == digest)
+            .unwrap_or(false);
+        if unchanged {
+            return Ok(false);
+        }
+        if let Ok(mut g) = self.acceptor.write() {
+            *g = acceptor;
+        }
+        if let Ok(mut g) = self.loaded_digest.write() {
+            *g = digest;
+        }
+        tracing::info!(cert = %self.cert_path.display(), "reloaded native client TLS certificate");
+        Ok(true)
+    }
+
+    pub async fn serve(
+        self,
+        listener: tokio::net::TcpListener,
+        app: Router,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> anyhow::Result<()> {
+        let capacity = Arc::new(Semaphore::new(4096));
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+        let reload_task = if !self.reload_interval.is_zero() {
+            let server = self.clone();
+            let mut reload_shutdown = shutdown.clone();
+            Some(tokio::spawn(async move {
+                let mut interval = tokio::time::interval(server.reload_interval);
+                interval.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = interval.tick() => {
+                            if let Err(error) = server.reload().await {
+                                tracing::warn!(%error, "client TLS certificate reload failed; keeping active certificate");
+                            }
+                        }
+                        changed = reload_shutdown.changed() => {
+                            if changed.is_err() || *reload_shutdown.borrow() { break; }
+                        }
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+        loop {
+            let permit = tokio::select! {
+                changed = shutdown.changed() => { if changed.is_err() || *shutdown.borrow() { break; } continue; }
+                permit = capacity.clone().acquire_owned() => permit?,
+            };
+            let (socket, _) = tokio::select! {
+                changed = shutdown.changed() => { if changed.is_err() || *shutdown.borrow() { break; } continue; }
+                accepted = listener.accept() => accepted?,
+            };
+            let acceptor = match self.acceptor.read() {
+                Ok(g) => g.clone(),
+                Err(p) => p.into_inner().clone(),
+            };
+            let app = app.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let stream =
+                    match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(socket))
+                        .await
+                    {
+                        Ok(Ok(stream)) => stream,
+                        Ok(Err(error)) => {
+                            tracing::debug!(%error, "client TLS handshake rejected");
+                            return;
+                        }
+                        Err(_) => {
+                            tracing::debug!("client TLS handshake timed out");
+                            return;
+                        }
+                    };
+                let service = hyper_util::service::TowerToHyperService::new(app);
+                if let Err(error) = hyper_util::server::conn::auto::Builder::new(
+                    hyper_util::rt::TokioExecutor::new(),
+                )
+                .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                .await
+                {
+                    tracing::debug!(%error, "client TLS connection closed with error");
+                }
+            });
+        }
+        if let Some(task) = reload_task {
+            let _ = task.await;
+        }
+        Ok(())
     }
 }
 
@@ -846,6 +1003,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/admin/autoscale/evaluate",
             post(admin_autoscale_evaluate),
+        )
+        .route(
+            "/v1/admin/autoscale/observations",
+            get(admin_autoscale_observations),
         )
         .route("/v1/admin/backup", post(admin_backup))
         .route("/v1/admin/support-bundle", get(admin_support_bundle))
@@ -1701,7 +1862,62 @@ async fn control_plane_replace_voter(
 struct AutoscaleEvaluateRequest {
     #[serde(default)]
     policy: crate::autoscale::RoleBaselinePolicy,
+    #[serde(default)]
     nodes: Vec<crate::autoscale::FleetNodeObservation>,
+    #[serde(default)]
+    reset: bool,
+}
+
+async fn synthesize_live_fleet_observations(
+    state: &AppState,
+) -> Vec<crate::autoscale::FleetNodeObservation> {
+    let voter_ids: std::collections::BTreeSet<u64> = match &state.control_plane {
+        Some(cp) => cp.status().await.membership.into_iter().collect(),
+        None => std::collections::BTreeSet::new(),
+    };
+    let local_pressure = if let Some(local_node) = state.storage_node_id.as_ref() {
+        let (caps, _, _, cap) = state.control.local_node_role_state(local_node).await;
+        let reading = state.demand.role_pressure(caps, &cap);
+        crate::autoscale::RolePressureSnapshot {
+            storage_pressure: reading.storage_pressure,
+            compute_pressure: reading.compute_pressure,
+            gateway_pressure: reading.gateway_pressure,
+        }
+    } else {
+        crate::autoscale::RolePressureSnapshot::default()
+    };
+    let mut observations = state
+        .control
+        .live_fleet_observations(&voter_ids, state.storage_node_id.as_ref(), local_pressure)
+        .await;
+    let seen: std::collections::BTreeSet<String> =
+        observations.iter().map(|n| n.node_id.clone()).collect();
+    for member in state.membership.members().await {
+        if !member.capabilities.storage && !seen.contains(&member.node_id) {
+            observations.push(crate::autoscale::FleetNodeObservation {
+                node_id: member.node_id,
+                is_control_voter: false,
+                storage: false,
+                compute: member.capabilities.compute,
+                gateway: member.capabilities.gateway,
+                draining: false,
+                safe_to_remove: true,
+                storage_pressure: 0.0,
+                compute_pressure: 0.0,
+                gateway_pressure: 0.0,
+            });
+        }
+    }
+    observations
+}
+
+async fn admin_autoscale_observations(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    authorize_admin(&state, &headers)?;
+    let nodes = synthesize_live_fleet_observations(&state).await;
+    Ok(Json(serde_json::json!({ "nodes": nodes })))
 }
 
 async fn admin_autoscale_evaluate(
@@ -1711,9 +1927,21 @@ async fn admin_autoscale_evaluate(
 ) -> Result<impl IntoResponse, ApiError> {
     authorize_admin(&state, &headers)?;
     req.policy.validate().map_err(ApiError::bad_request)?;
-    let mut scaler = crate::autoscale::RoleAwareAutoscaler::default();
-    let decisions = scaler.evaluate_fleet(&req.policy, &req.nodes);
-    Ok(Json(serde_json::json!({ "decisions": decisions })))
+    let (source, nodes) = if req.nodes.is_empty() {
+        ("live", synthesize_live_fleet_observations(&state).await)
+    } else {
+        ("supplied", req.nodes)
+    };
+    let mut autoscaler = state.autoscaler.lock().await;
+    if req.reset {
+        autoscaler.role_aware.reset();
+    }
+    let decisions = autoscaler.role_aware.evaluate_fleet(&req.policy, &nodes);
+    Ok(Json(serde_json::json!({
+        "source": source,
+        "nodes": nodes,
+        "decisions": decisions,
+    })))
 }
 
 async fn control_plane_remove_voter(
@@ -9512,9 +9740,21 @@ async fn state_store_mutate(
                     unique: declared.unique,
                 });
             }
+            let key = decode_base64("key_base64", &key_base64)?;
+            let payload = decode_base64("payload_base64", &payload_base64)?;
+            if let Some(schema) = state.control.effective_domain_schema(store.space_id).await {
+                if let Err(violation) =
+                    crate::schema::validate_record_against_schema(&schema, &key, &payload)
+                {
+                    return Err(ApiError::schema_violation(format!(
+                        "StateStore {}: {violation}",
+                        store.name
+                    )));
+                }
+            }
             crate::state_store::StateStoreMutationOp::PutRow {
-                key: decode_base64("key_base64", &key_base64)?,
-                payload: decode_base64("payload_base64", &payload_base64)?,
+                key,
+                payload,
                 named: named_out,
                 metadata: metadata_base64
                     .into_iter()
@@ -11051,6 +11291,82 @@ async fn execute_reader_commands(
     }
 }
 
+async fn sync_reader_lifecycle_to_rf3(
+    state: &AppState,
+    reader: &crate::control::ReaderDefinition,
+    tag: &str,
+    allow_unwritten: bool,
+) -> Result<Option<(Option<String>, Option<String>)>, ApiError> {
+    for attempt in 0..3u8 {
+        let Some(mut live) =
+            load_live_reader_progress(state, reader, allow_unwritten && attempt == 0).await?
+        else {
+            return Ok(None);
+        };
+        let needs_reset = live.needs_sync_commit
+            || live.prior_sequence == 0
+            || live.delivered_cursor != live.acknowledged_cursor
+            || live.delivered != live.acknowledged
+            || live.last_fetch_request_id.is_some();
+        if !needs_reset {
+            return Ok(Some((live.acknowledged_cursor, live.delivered_cursor)));
+        }
+        live.delivered = live.acknowledged.clone();
+        live.delivered_cursor = live.acknowledged_cursor.clone();
+        live.previous.clear();
+        live.previous_cursor = None;
+        live.last_fetch_request_id = None;
+        let next_seq = live.prior_sequence + 1;
+        let mutation = crate::reader_progress::ReaderProgressMutation {
+            reader_id: reader.reader_id,
+            feed_id: reader.feed_id,
+            ownership_epoch: live.assignment.ownership_epoch,
+            sequence: next_seq,
+            request_id: derived_reader_lifecycle_request_id(
+                reader.reader_id,
+                tag,
+                reader.session_epoch,
+                reader.seek_generation,
+            ),
+            expected_cursor: live.prior_cas_cursor.clone(),
+            cursor: format!(
+                "rp1_{tag}_{}_{}_{}",
+                reader.session_epoch, reader.seek_generation, next_seq
+            ),
+            session_epoch: reader.session_epoch.max(1),
+            acknowledged: live.acknowledged.clone(),
+            delivered: live.delivered.clone(),
+            previous: BTreeMap::new(),
+            last_fetch_limit: 0,
+            last_fetch_retry_after_ms: 0,
+            last_fetch_request_id: None,
+            delivered_cursor: live.delivered_cursor.clone(),
+            acknowledged_cursor: live.acknowledged_cursor.clone(),
+            previous_cursor: None,
+            uses_frontier: live.uses_frontier,
+            seek_generation: reader.seek_generation,
+        };
+        match commit_live_reader_mutation(state, &live.coordinator, mutation).await {
+            Ok(committed) => {
+                return Ok(Some((
+                    committed.acknowledged_cursor,
+                    committed.delivered_cursor,
+                )));
+            }
+            Err(
+                crate::reader_progress::ReaderProgressJournalError::Sequence
+                | crate::reader_progress::ReaderProgressJournalError::Conflict,
+            ) if attempt < 2 => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(error) => return Err(reader_progress_api_error(error)),
+        }
+    }
+    Err(ApiError::unavailable(
+        "Reader progress lifecycle synchronization could not commit; retry session open",
+    ))
+}
+
 async fn reader_open(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -11074,10 +11390,19 @@ async fn reader_open(
         request.request_id,
     )
     .await?;
-    let reader: crate::control::ReaderDefinition =
+    let mut reader: crate::control::ReaderDefinition =
         serde_json::from_value(execution.results[0].data.clone())
             .map_err(|error| ApiError::unavailable(error.to_string()))?;
-    let _ = resolve_active_reader_frontier(&state, &reader).await;
+    let allow_unwritten = reader.session_epoch == 1 && reader.acknowledged_cursor.is_none();
+    if let Some((ack_cursor, del_cursor)) =
+        sync_reader_lifecycle_to_rf3(&state, &reader, "open", allow_unwritten).await?
+    {
+        reader.acknowledged_cursor = ack_cursor;
+        reader.delivered_cursor = del_cursor;
+    }
+    state
+        .reader_pacing
+        .reconcile_settled_delivery(reader.reader_id);
     record_reader_traffic(
         &state,
         reader.reader_id,
@@ -11085,6 +11410,49 @@ async fn reader_open(
         0,
     );
     Ok(Json(reader_session_response(reader)))
+}
+
+fn derived_reader_lifecycle_request_id(
+    reader_id: Uuid,
+    tag: &str,
+    session_epoch: u64,
+    seek_generation: u64,
+) -> Uuid {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"whitewater-reader-progress-lifecycle-v1");
+    hash.update(reader_id.as_bytes());
+    hash.update(tag.as_bytes());
+    hash.update(&session_epoch.to_le_bytes());
+    hash.update(&seek_generation.to_le_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&hash.finalize().as_bytes()[..16]);
+    Uuid::from_bytes(bytes)
+}
+
+fn reader_assignment_coordinator(
+    state: &AppState,
+    assignment: crate::reader_progress::ReaderProgressAssignment,
+) -> Option<(
+    crate::reader_progress::ReaderProgressCoordinator,
+    crate::reader_progress::ReaderProgressAssignment,
+)> {
+    let key = match &state.internal_mtls {
+        Some(_) => None,
+        None => Some(state.internal_key.as_ref()?.clone()),
+    };
+    let transport = crate::reader_progress::HttpReaderProgressTransport::with_client(
+        assignment.clone(),
+        state.control_endpoints.as_ref().clone(),
+        key,
+        state.internal_http.clone(),
+    );
+    Some((
+        crate::reader_progress::ReaderProgressCoordinator::new(
+            assignment.clone(),
+            std::sync::Arc::new(transport),
+        ),
+        assignment,
+    ))
 }
 
 async fn reader_progress_coordinator_if_ready(
@@ -11112,35 +11480,428 @@ async fn reader_progress_coordinator_if_ready(
             return Ok(None);
         }
     }
-    let transport = match &state.internal_mtls {
-        Some(material) => crate::reader_progress::HttpReaderProgressTransport::new_mtls(
-            assignment.clone(),
-            state.control_endpoints.as_ref().clone(),
-            &material.ca_pem,
-            &material.identity_pem,
-            Duration::from_secs(5),
-        )
-        .map_err(|_| ApiError::unavailable("Reader progress mTLS transport failed to build"))?,
-        None => {
-            let Some(key) = state.internal_key.as_ref() else {
-                return Ok(None);
-            };
-            crate::reader_progress::HttpReaderProgressTransport::new(
-                assignment.clone(),
-                state.control_endpoints.as_ref().clone(),
-                key.clone(),
-                Duration::from_secs(5),
-            )
-            .map_err(|_| ApiError::unavailable("Reader progress transport failed to build"))?
-        }
+    Ok(reader_assignment_coordinator(state, assignment))
+}
+
+async fn reader_coordinator_recovered(
+    state: &AppState,
+    coordinator: &crate::reader_progress::ReaderProgressCoordinator,
+    reader_id: Uuid,
+) -> Result<
+    (
+        crate::reader_progress::ReaderProgressCoordinator,
+        crate::reader_progress::ReaderProgressAssignment,
+    ),
+    ApiError,
+> {
+    let Some(_gate) = state.subscription_recovery_gates.try_acquire(reader_id) else {
+        return Err(ApiError::unavailable(
+            "Reader progress owner recovery is already in flight",
+        ));
     };
-    Ok(Some((
-        crate::reader_progress::ReaderProgressCoordinator::new(
-            assignment.clone(),
-            std::sync::Arc::new(transport),
+    let mut last_error = crate::reader_progress::ReaderProgressJournalError::Unavailable;
+    for attempt in 0..12 {
+        let current = state
+            .control
+            .active_reader_progress_assignment_by_id(reader_id)
+            .await
+            .unwrap_or_else(|| coordinator.assignment().clone());
+        let Some((attempt_coord, attempt_assign)) = reader_assignment_coordinator(state, current)
+        else {
+            return Err(ApiError::unavailable(
+                "Reader progress transport is unavailable",
+            ));
+        };
+        let evidence = match attempt_coord.inspect_evidence().await {
+            Ok(evidence) if evidence.len() >= 2 => evidence,
+            Ok(_) => {
+                last_error = crate::reader_progress::ReaderProgressJournalError::NoQuorum;
+                if attempt < 11 {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+                continue;
+            }
+            Err(error) => {
+                last_error = error;
+                if attempt < 11 {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+                continue;
+            }
+        };
+        let recovered =
+            crate::reader_progress::ReaderProgressCoordinator::recovered_committed(&evidence)
+                .map_err(reader_progress_api_error)?;
+        if evidence
+            .iter()
+            .any(|(node, _)| node == &attempt_assign.owner)
+        {
+            let needs_heal = evidence.iter().any(|(_, insp)| {
+                let stale = [&insp.committed, &insp.prepared]
+                    .into_iter()
+                    .flatten()
+                    .any(|m| m.ownership_epoch != attempt_assign.ownership_epoch);
+                let behind = match (&insp.committed, &recovered) {
+                    (Some(c), Some(r)) => !c.same_identity(r),
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+                stale || behind || insp.prepared.is_some()
+            });
+            let same_epoch_dirty = evidence.iter().any(|(_, insp)| {
+                let same_epoch = insp
+                    .committed
+                    .as_ref()
+                    .is_some_and(|c| c.ownership_epoch == attempt_assign.ownership_epoch)
+                    || insp
+                        .prepared
+                        .as_ref()
+                        .is_some_and(|p| p.ownership_epoch == attempt_assign.ownership_epoch);
+                let behind = match (&insp.committed, &recovered) {
+                    (Some(c), Some(r)) => !c.same_identity(r),
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+                same_epoch && (behind || insp.prepared.is_some())
+            });
+            if !needs_heal
+                || (!same_epoch_dirty
+                    && attempt_coord
+                        .adopt_recovered_quorum(recovered.clone())
+                        .await
+                        .is_ok())
+            {
+                return Ok((attempt_coord, attempt_assign));
+            }
+        }
+        let proposed_owner = match attempt_coord.recovery_owner(&evidence, recovered.as_ref()) {
+            Ok(owner) => owner,
+            Err(error) => {
+                last_error = error;
+                if attempt < 11 {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+                continue;
+            }
+        };
+        let next_epoch = attempt_assign
+            .ownership_epoch
+            .checked_add(1)
+            .ok_or_else(|| ApiError::unavailable("Reader progress ownership epoch overflowed"))?;
+        if state
+            .progress_authority
+            .execute_placement_commands(vec![crate::control::Command::RecoverReaderProgressOwner {
+                reader_id,
+                expected_ownership_epoch: attempt_assign.ownership_epoch,
+                new_owner: proposed_owner.clone(),
+            }])
+            .await
+            .is_err()
+        {
+            last_error = crate::reader_progress::ReaderProgressJournalError::Unavailable;
+            if attempt < 11 {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+            continue;
+        }
+        let next_assign = crate::reader_progress::ReaderProgressAssignment::try_new(
+            reader_id,
+            proposed_owner,
+            attempt_assign.replicas.clone(),
+            next_epoch,
+        )
+        .map_err(reader_progress_api_error)?;
+        let Some((next_coord, next_assign)) = reader_assignment_coordinator(state, next_assign)
+        else {
+            return Err(ApiError::unavailable(
+                "Reader progress transport is unavailable",
+            ));
+        };
+        match next_coord.adopt_recovered_quorum(recovered).await {
+            Ok(_) => return Ok((next_coord, next_assign)),
+            Err(error) => {
+                last_error = error;
+                if attempt < 11 {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+            }
+        }
+    }
+    Err(reader_progress_api_error(last_error))
+}
+
+struct LiveReaderProgress {
+    coordinator: crate::reader_progress::ReaderProgressCoordinator,
+    assignment: crate::reader_progress::ReaderProgressAssignment,
+    prior_sequence: u64,
+    prior_cas_cursor: Option<String>,
+    uses_frontier: bool,
+    acknowledged_cursor: Option<String>,
+    delivered_cursor: Option<String>,
+    previous_cursor: Option<String>,
+    acknowledged: BTreeMap<RangeId, String>,
+    delivered: BTreeMap<RangeId, String>,
+    previous: BTreeMap<RangeId, String>,
+    last_fetch_limit: usize,
+    last_fetch_retry_after_ms: u64,
+    last_fetch_request_id: Option<Uuid>,
+    needs_sync_commit: bool,
+}
+
+async fn read_reader_committed_with_recovery(
+    state: &AppState,
+    reader_id: Uuid,
+    allow_initial_unwritten_open: bool,
+) -> Result<
+    Option<(
+        crate::reader_progress::ReaderProgressCoordinator,
+        crate::reader_progress::ReaderProgressAssignment,
+        Option<crate::reader_progress::ReaderProgressMutation>,
+    )>,
+    ApiError,
+> {
+    let Some((coordinator, assignment)) =
+        reader_progress_coordinator_if_ready(state, reader_id).await?
+    else {
+        return Ok(None);
+    };
+    match coordinator.read_committed().await {
+        Ok(row) => return Ok(Some((coordinator, assignment, row))),
+        Err(
+            crate::reader_progress::ReaderProgressJournalError::NoQuorum
+            | crate::reader_progress::ReaderProgressJournalError::Unavailable
+            | crate::reader_progress::ReaderProgressJournalError::StaleEpoch
+            | crate::reader_progress::ReaderProgressJournalError::InvalidAssignment
+            | crate::reader_progress::ReaderProgressJournalError::Conflict,
+        ) => {}
+        Err(error) => return Err(reader_progress_api_error(error)),
+    }
+    let _ = coordinator.settle_stranded_prepare().await;
+    if let Ok(row) = coordinator.read_committed().await {
+        return Ok(Some((coordinator, assignment, row)));
+    }
+    let (recovered_coord, recovered_assign) =
+        reader_coordinator_recovered(state, &coordinator, reader_id).await?;
+    match recovered_coord.read_committed().await {
+        Ok(row) => Ok(Some((recovered_coord, recovered_assign, row))),
+        Err(crate::reader_progress::ReaderProgressJournalError::NoQuorum)
+            if allow_initial_unwritten_open =>
+        {
+            let evidence = recovered_coord
+                .inspect_evidence()
+                .await
+                .map_err(reader_progress_api_error)?;
+            let owner_seen = evidence
+                .iter()
+                .any(|(node, _)| node == &recovered_assign.owner);
+            let all_empty = evidence
+                .iter()
+                .all(|(_, insp)| insp.committed.is_none() && insp.prepared.is_none());
+            if evidence.len() >= 2 && owner_seen && all_empty {
+                Ok(Some((recovered_coord, recovered_assign, None)))
+            } else {
+                Err(reader_progress_api_error(
+                    crate::reader_progress::ReaderProgressJournalError::NoQuorum,
+                ))
+            }
+        }
+        Err(error) => Err(reader_progress_api_error(error)),
+    }
+}
+
+async fn seed_live_from_catalog(
+    state: &AppState,
+    reader: &crate::control::ReaderDefinition,
+    coordinator: crate::reader_progress::ReaderProgressCoordinator,
+    assignment: crate::reader_progress::ReaderProgressAssignment,
+    prior_sequence: u64,
+    prior_cas_cursor: Option<String>,
+) -> LiveReaderProgress {
+    let cf = state.control.active_reader_frontier(reader.reader_id).await;
+    let uses_frontier = cf.is_some();
+    let (
+        acknowledged,
+        delivered,
+        previous,
+        last_fetch_limit,
+        last_fetch_retry_after_ms,
+        last_fetch_request_id,
+    ) = match cf {
+        Some(f) => (
+            f.acknowledged,
+            f.delivered,
+            f.previous,
+            f.last_fetch_limit,
+            f.last_fetch_retry_after_ms,
+            f.last_fetch_request_id,
         ),
+        None => (
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            reader.last_delivery.as_ref().map_or(0, |d| d.limit),
+            reader
+                .last_delivery
+                .as_ref()
+                .map_or(0, |d| d.retry_after_ms),
+            reader.last_delivery.as_ref().map(|d| d.request_id),
+        ),
+    };
+    let previous_cursor = if uses_frontier {
+        None
+    } else {
+        reader
+            .last_delivery
+            .as_ref()
+            .and_then(|d| d.previous_cursor.clone())
+    };
+    LiveReaderProgress {
+        coordinator,
         assignment,
-    )))
+        prior_sequence,
+        prior_cas_cursor,
+        uses_frontier,
+        acknowledged_cursor: reader.acknowledged_cursor.clone(),
+        delivered_cursor: reader.delivered_cursor.clone(),
+        previous_cursor,
+        acknowledged,
+        delivered,
+        previous,
+        last_fetch_limit,
+        last_fetch_retry_after_ms,
+        last_fetch_request_id,
+        needs_sync_commit: true,
+    }
+}
+
+async fn load_live_reader_progress(
+    state: &AppState,
+    reader: &crate::control::ReaderDefinition,
+    allow_initial_unwritten_open: bool,
+) -> Result<Option<LiveReaderProgress>, ApiError> {
+    let Some((coordinator, assignment, row)) =
+        read_reader_committed_with_recovery(state, reader.reader_id, allow_initial_unwritten_open)
+            .await?
+    else {
+        return Ok(None);
+    };
+    let live = match row {
+        None => seed_live_from_catalog(state, reader, coordinator, assignment, 0, None).await,
+        Some(row) if row.seek_generation < reader.seek_generation => {
+            seed_live_from_catalog(
+                state,
+                reader,
+                coordinator,
+                assignment,
+                row.sequence,
+                Some(row.cursor),
+            )
+            .await
+        }
+        Some(row) if row.session_epoch < reader.session_epoch => LiveReaderProgress {
+            coordinator,
+            assignment,
+            prior_sequence: row.sequence,
+            prior_cas_cursor: Some(row.cursor),
+            uses_frontier: row.uses_frontier || !row.acknowledged.is_empty(),
+            acknowledged_cursor: row.acknowledged_cursor.clone(),
+            delivered_cursor: row.acknowledged_cursor,
+            previous_cursor: None,
+            delivered: row.acknowledged.clone(),
+            acknowledged: row.acknowledged,
+            previous: BTreeMap::new(),
+            last_fetch_limit: 0,
+            last_fetch_retry_after_ms: 0,
+            last_fetch_request_id: None,
+            needs_sync_commit: true,
+        },
+        Some(row) => LiveReaderProgress {
+            coordinator,
+            assignment,
+            prior_sequence: row.sequence,
+            prior_cas_cursor: Some(row.cursor),
+            uses_frontier: row.uses_frontier
+                || !row.delivered.is_empty()
+                || !row.acknowledged.is_empty(),
+            acknowledged_cursor: row.acknowledged_cursor,
+            delivered_cursor: row.delivered_cursor,
+            previous_cursor: row.previous_cursor,
+            acknowledged: row.acknowledged,
+            delivered: row.delivered,
+            previous: row.previous,
+            last_fetch_limit: row.last_fetch_limit,
+            last_fetch_retry_after_ms: row.last_fetch_retry_after_ms,
+            last_fetch_request_id: row.last_fetch_request_id,
+            needs_sync_commit: false,
+        },
+    };
+    Ok(Some(live))
+}
+
+async fn commit_live_reader_mutation(
+    state: &AppState,
+    coordinator: &crate::reader_progress::ReaderProgressCoordinator,
+    mut mutation: crate::reader_progress::ReaderProgressMutation,
+) -> Result<
+    crate::reader_progress::ReaderProgressMutation,
+    crate::reader_progress::ReaderProgressJournalError,
+> {
+    match coordinator.apply(mutation.clone()).await {
+        Ok(_) => return Ok(mutation),
+        Err(crate::reader_progress::ReaderProgressJournalError::Sequence) => {
+            if let Ok(Some(_)) = coordinator.settle_stranded_prepare().await {
+                return Err(crate::reader_progress::ReaderProgressJournalError::Sequence);
+            }
+            if let Ok(Some(existing)) = coordinator.read_committed().await {
+                if existing.request_id == mutation.request_id {
+                    return Ok(existing);
+                }
+                if existing.sequence >= mutation.sequence {
+                    return Err(crate::reader_progress::ReaderProgressJournalError::Sequence);
+                }
+            }
+        }
+        Err(crate::reader_progress::ReaderProgressJournalError::AmbiguousCommit) => {
+            match coordinator.reconcile_retry(mutation.clone()).await {
+                Ok(committed) => return Ok(committed),
+                Err(
+                    crate::reader_progress::ReaderProgressJournalError::NoQuorum
+                    | crate::reader_progress::ReaderProgressJournalError::Unavailable
+                    | crate::reader_progress::ReaderProgressJournalError::StaleEpoch
+                    | crate::reader_progress::ReaderProgressJournalError::InvalidAssignment
+                    | crate::reader_progress::ReaderProgressJournalError::Sequence,
+                ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(
+            crate::reader_progress::ReaderProgressJournalError::NoQuorum
+            | crate::reader_progress::ReaderProgressJournalError::Unavailable
+            | crate::reader_progress::ReaderProgressJournalError::StaleEpoch
+            | crate::reader_progress::ReaderProgressJournalError::InvalidAssignment,
+        ) => {}
+        Err(error) => return Err(error),
+    }
+    let (recovered_coord, recovered_assign) =
+        reader_coordinator_recovered(state, coordinator, mutation.reader_id)
+            .await
+            .map_err(|_| crate::reader_progress::ReaderProgressJournalError::NoQuorum)?;
+    if let Ok(Some(existing)) = recovered_coord.read_committed().await {
+        if existing.request_id == mutation.request_id {
+            return Ok(existing);
+        }
+        if existing.sequence >= mutation.sequence {
+            return Err(crate::reader_progress::ReaderProgressJournalError::Sequence);
+        }
+    }
+    mutation.ownership_epoch = recovered_assign.ownership_epoch;
+    match recovered_coord.apply(mutation.clone()).await {
+        Ok(_) => Ok(mutation),
+        Err(crate::reader_progress::ReaderProgressJournalError::AmbiguousCommit) => {
+            recovered_coord.reconcile_retry(mutation).await
+        }
+        Err(error) => Err(error),
+    }
 }
 
 async fn resolve_active_reader_frontier(
@@ -11403,6 +12164,487 @@ async fn replay_reader_delivery(
     .into_response())
 }
 
+async fn replay_live_reader_page(
+    state: &AppState,
+    reader: &crate::control::ReaderDefinition,
+    feed_name: &str,
+    request: &ReaderFetchRequest,
+    live: &LiveReaderProgress,
+    binary: bool,
+) -> Result<Response, ApiError> {
+    let reopen = || {
+        ApiError::unavailable(
+            "Reader fetch request already delivered; reopen the session to replay unacknowledged progress",
+        )
+    };
+    if live.last_fetch_request_id != Some(request.request_id) || live.last_fetch_limit == 0 {
+        return Err(reopen());
+    }
+    let (frames, delivered_cursor) = if live.uses_frontier {
+        if live.delivered.is_empty() {
+            return Err(reopen());
+        }
+        let (frames, progress) = read_reader_frontier(
+            state,
+            reader.feed_id,
+            feed_name,
+            &live.previous,
+            live.last_fetch_limit,
+        )
+        .await?;
+        if frames.is_empty() || progress != live.delivered {
+            return Err(reopen());
+        }
+        (
+            frames,
+            Some(reader_frontier_cursor(
+                reader.reader_id,
+                request.session_epoch,
+                request.request_id,
+            )),
+        )
+    } else {
+        let timestamp_start = match (&reader.start, &live.previous_cursor) {
+            (crate::control::ReaderStart::Timestamp(value), None) => Some(*value),
+            _ => None,
+        };
+        let mut frames = read_complete_feed(
+            state,
+            reader.feed_id,
+            feed_name,
+            live.previous_cursor.as_deref(),
+            if timestamp_start.is_some() {
+                10_000
+            } else {
+                live.last_fetch_limit
+            },
+            false,
+            timestamp_start.is_some(),
+        )
+        .await?;
+        if let Some(timestamp) = timestamp_start {
+            frames.retain(|item| {
+                decode_record(&item.frame)
+                    .map(|record| record.event_time_ns >= timestamp)
+                    .unwrap_or(false)
+            });
+            frames.truncate(live.last_fetch_limit);
+        }
+        if frames.is_empty()
+            || frames.last().map(|item| item.cursor.clone()) != live.delivered_cursor
+        {
+            return Err(reopen());
+        }
+        (frames, live.delivered_cursor.clone())
+    };
+    state.demand.record_read(frames.len());
+    record_reader_traffic(
+        state,
+        reader.reader_id,
+        crate::demand::ReaderTrafficOp::Fetch,
+        frames.len(),
+    );
+    if binary {
+        return reader_fetch_frames_response(
+            frames,
+            delivered_cursor,
+            live.acknowledged_cursor.clone(),
+            live.last_fetch_limit,
+            live.last_fetch_retry_after_ms,
+        );
+    }
+    let source = record_source_by_id(state, reader.feed_id).await;
+    let records = frames
+        .into_iter()
+        .map(|item| {
+            decode_record(&item.frame).map(|record| {
+                record_response(
+                    CursorRecord {
+                        cursor: item.cursor,
+                        record,
+                    },
+                    source.clone(),
+                )
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| ApiError::unavailable(error.to_string()))?;
+    Ok(Json(ReaderFetchResponse {
+        records,
+        delivered_cursor,
+        acknowledged_cursor: live.acknowledged_cursor.clone(),
+        recommended_capacity: live.last_fetch_limit,
+        retry_after_ms: live.last_fetch_retry_after_ms,
+    })
+    .into_response())
+}
+
+fn build_reader_ack_mutation(
+    reader: &crate::control::ReaderDefinition,
+    live: &LiveReaderProgress,
+    session_epoch: u64,
+    request_id: Uuid,
+) -> crate::reader_progress::ReaderProgressMutation {
+    let next_seq = live.prior_sequence + 1;
+    crate::reader_progress::ReaderProgressMutation {
+        reader_id: reader.reader_id,
+        feed_id: reader.feed_id,
+        ownership_epoch: live.assignment.ownership_epoch,
+        sequence: next_seq,
+        request_id,
+        expected_cursor: live.prior_cas_cursor.clone(),
+        cursor: format!("rp1_ack_{session_epoch}_{next_seq}"),
+        session_epoch: session_epoch.max(1),
+        acknowledged: live.acknowledged.clone(),
+        delivered: live.delivered.clone(),
+        previous: live.previous.clone(),
+        last_fetch_limit: live.last_fetch_limit,
+        last_fetch_retry_after_ms: live.last_fetch_retry_after_ms,
+        last_fetch_request_id: live.last_fetch_request_id,
+        delivered_cursor: live.delivered_cursor.clone(),
+        acknowledged_cursor: live.acknowledged_cursor.clone(),
+        previous_cursor: live.previous_cursor.clone(),
+        uses_frontier: live.uses_frontier,
+        seek_generation: reader.seek_generation,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_reader_fetch_response(
+    state: &AppState,
+    feed_id: Uuid,
+    frames: Vec<StoredRangeFrame>,
+    delivered_cursor: Option<String>,
+    acknowledged_cursor: Option<String>,
+    recommended_capacity: usize,
+    retry_after_ms: u64,
+    wants_binary: bool,
+) -> Result<Response, ApiError> {
+    if wants_binary {
+        return reader_fetch_frames_response(
+            frames,
+            delivered_cursor,
+            acknowledged_cursor,
+            recommended_capacity,
+            retry_after_ms,
+        );
+    }
+    let source = record_source_by_id(state, feed_id).await;
+    let records = frames
+        .into_iter()
+        .map(|item| {
+            decode_record(&item.frame).map(|record| {
+                record_response(
+                    CursorRecord {
+                        cursor: item.cursor,
+                        record,
+                    },
+                    source.clone(),
+                )
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| ApiError::unavailable(error.to_string()))?;
+    Ok(Json(ReaderFetchResponse {
+        records,
+        delivered_cursor,
+        acknowledged_cursor,
+        recommended_capacity,
+        retry_after_ms,
+    })
+    .into_response())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_reader_fetch_mutation(
+    reader: &crate::control::ReaderDefinition,
+    live: &LiveReaderProgress,
+    request: &ReaderFetchRequest,
+    next_frontier: Option<BTreeMap<RangeId, String>>,
+    use_frontier: bool,
+    delivered_cursor: &Option<String>,
+    limit: usize,
+    retry_ms: u64,
+) -> crate::reader_progress::ReaderProgressMutation {
+    let next_seq = live.prior_sequence + 1;
+    crate::reader_progress::ReaderProgressMutation {
+        reader_id: reader.reader_id,
+        feed_id: reader.feed_id,
+        ownership_epoch: live.assignment.ownership_epoch,
+        sequence: next_seq,
+        request_id: request.request_id,
+        expected_cursor: live.prior_cas_cursor.clone(),
+        cursor: delivered_cursor
+            .clone()
+            .unwrap_or_else(|| format!("rp1_fetch_{}_{}", request.session_epoch, next_seq)),
+        session_epoch: request.session_epoch.max(1),
+        acknowledged: live.acknowledged.clone(),
+        delivered: next_frontier.unwrap_or_else(|| live.delivered.clone()),
+        previous: if use_frontier {
+            live.delivered.clone()
+        } else {
+            BTreeMap::new()
+        },
+        last_fetch_limit: limit,
+        last_fetch_retry_after_ms: retry_ms,
+        last_fetch_request_id: Some(request.request_id),
+        delivered_cursor: delivered_cursor.clone(),
+        acknowledged_cursor: live.acknowledged_cursor.clone(),
+        previous_cursor: if use_frontier {
+            None
+        } else {
+            live.delivered_cursor.clone()
+        },
+        uses_frontier: use_frontier,
+        seek_generation: reader.seek_generation,
+    }
+}
+
+async fn reader_fetch_rf3(
+    state: &AppState,
+    reader: crate::control::ReaderDefinition,
+    feed_name: String,
+    request: ReaderFetchRequest,
+    wants_binary: bool,
+) -> Result<Response, ApiError> {
+    let client_limit = request
+        .limit
+        .unwrap_or(reader.session_capacity)
+        .min(reader.session_capacity)
+        .max(1);
+    let mut ack_observed = false;
+    let mut stale_attempts = 0u8;
+    let (frames, delivered_cursor, acknowledged_cursor, page_bytes, limit, pacing_max, retry_ms) = loop {
+        let mut live = load_live_reader_progress(state, &reader, false)
+            .await?
+            .ok_or_else(|| ApiError::unavailable("Reader progress shard is unavailable"))?;
+        if live.last_fetch_request_id == Some(request.request_id) {
+            return replay_live_reader_page(
+                state,
+                &reader,
+                &feed_name,
+                &request,
+                &live,
+                wants_binary,
+            )
+            .await;
+        }
+        let mut has_pending_ack = false;
+        if let Some(ack_cursor) = &request.ack_cursor {
+            if live.acknowledged_cursor.as_deref() != Some(ack_cursor.as_str()) {
+                if live.delivered_cursor.as_deref() != Some(ack_cursor.as_str()) {
+                    return Err(ApiError::bad_request(
+                        "Reader acknowledgement must match the latest delivered Cursor",
+                    ));
+                }
+                live.acknowledged_cursor = Some(ack_cursor.clone());
+                live.acknowledged = live.delivered.clone();
+                has_pending_ack = true;
+            }
+            if !ack_observed {
+                ack_observed = true;
+                state.reader_pacing.observe_ack(reader.reader_id);
+                record_reader_traffic(
+                    state,
+                    reader.reader_id,
+                    crate::demand::ReaderTrafficOp::Ack,
+                    0,
+                );
+            }
+        } else if live.acknowledged_cursor.is_some()
+            && live.acknowledged_cursor == live.delivered_cursor
+        {
+            state
+                .reader_pacing
+                .reconcile_settled_delivery(reader.reader_id);
+        }
+        let pressure = (state.demand.snapshot().requests_in_flight as f64 / 100.0).clamp(0.0, 1.0);
+        let pacing = state.reader_pacing.plan(
+            reader.reader_id,
+            reader.session_capacity,
+            client_limit,
+            pressure,
+            MAX_LOGICAL_READ_BYTES,
+        );
+        let retry_ms = pacing.retry_after.as_millis().min(u64::MAX as u128) as u64;
+        if pacing.max_records == 0 {
+            if has_pending_ack {
+                let m = build_reader_ack_mutation(
+                    &reader,
+                    &live,
+                    request.session_epoch,
+                    request.request_id,
+                );
+                commit_live_reader_mutation(state, &live.coordinator, m)
+                    .await
+                    .map_err(reader_progress_api_error)?;
+            }
+            record_reader_traffic(
+                state,
+                reader.reader_id,
+                crate::demand::ReaderTrafficOp::Fetch,
+                0,
+            );
+            return render_reader_fetch_response(
+                state,
+                reader.feed_id,
+                Vec::new(),
+                live.delivered_cursor,
+                live.acknowledged_cursor,
+                0,
+                retry_ms,
+                wants_binary,
+            )
+            .await;
+        }
+        let limit = pacing.max_records;
+        let ts_start = match (&reader.start, &live.delivered_cursor) {
+            (crate::control::ReaderStart::Timestamp(v), None) => Some(*v),
+            _ => None,
+        };
+        let use_frontier = live.uses_frontier
+            || ts_start.is_none()
+                && live.delivered_cursor.is_none()
+                && matches!(&reader.start, crate::control::ReaderStart::Beginning)
+                && read_placement(state, reader.feed_id, &feed_name)
+                    .await?
+                    .len()
+                    > 1;
+        let (mut frames, next_frontier) = if use_frontier {
+            let (f, prog) =
+                read_reader_frontier(state, reader.feed_id, &feed_name, &live.delivered, limit)
+                    .await?;
+            (f, Some(prog))
+        } else {
+            (
+                read_complete_feed(
+                    state,
+                    reader.feed_id,
+                    &feed_name,
+                    live.delivered_cursor.as_deref(),
+                    if ts_start.is_some() { 10_000 } else { limit },
+                    false,
+                    ts_start.is_some(),
+                )
+                .await?,
+                None,
+            )
+        };
+        if let Some(ts) = ts_start {
+            frames.retain(|i| {
+                decode_record(&i.frame)
+                    .map(|r| r.event_time_ns >= ts)
+                    .unwrap_or(false)
+            });
+            frames.truncate(limit);
+        }
+        let page_bytes = frames
+            .iter()
+            .map(|i| i.frame.len().saturating_add(i.cursor.len()))
+            .sum::<usize>();
+        let del = frames
+            .last()
+            .map(|i| {
+                if next_frontier.is_some() {
+                    reader_frontier_cursor(
+                        reader.reader_id,
+                        request.session_epoch,
+                        request.request_id,
+                    )
+                } else {
+                    i.cursor.clone()
+                }
+            })
+            .or_else(|| live.delivered_cursor.clone());
+        if !frames.is_empty() || has_pending_ack {
+            let m = if !frames.is_empty() {
+                build_reader_fetch_mutation(
+                    &reader,
+                    &live,
+                    &request,
+                    next_frontier,
+                    use_frontier,
+                    &del,
+                    limit,
+                    retry_ms,
+                )
+            } else {
+                build_reader_ack_mutation(&reader, &live, request.session_epoch, request.request_id)
+            };
+            match commit_live_reader_mutation(state, &live.coordinator, m).await {
+                Ok(c) => {
+                    break (
+                        frames,
+                        c.delivered_cursor,
+                        c.acknowledged_cursor,
+                        page_bytes,
+                        limit,
+                        pacing.max_records,
+                        retry_ms,
+                    )
+                }
+                Err(
+                    crate::reader_progress::ReaderProgressJournalError::Sequence
+                    | crate::reader_progress::ReaderProgressJournalError::Conflict,
+                ) => {
+                    if let Ok(Some(r)) = load_live_reader_progress(state, &reader, false).await {
+                        if r.last_fetch_request_id == Some(request.request_id) {
+                            return replay_live_reader_page(
+                                state,
+                                &reader,
+                                &feed_name,
+                                &request,
+                                &r,
+                                wants_binary,
+                            )
+                            .await;
+                        }
+                    }
+                    if stale_attempts < 2 {
+                        stale_attempts += 1;
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                    return Err(ApiError::unavailable(
+                        "Reader progress was not committed; reopen the session to retry safely",
+                    ));
+                }
+                Err(e) => return Err(reader_progress_api_error(e)),
+            }
+        }
+        break (
+            frames,
+            del,
+            live.acknowledged_cursor,
+            page_bytes,
+            limit,
+            pacing.max_records,
+            retry_ms,
+        );
+    };
+    state.demand.record_read(frames.len());
+    record_reader_traffic(
+        state,
+        reader.reader_id,
+        crate::demand::ReaderTrafficOp::Fetch,
+        frames.len(),
+    );
+    state
+        .reader_pacing
+        .record_page(reader.reader_id, frames.len(), page_bytes, limit);
+    render_reader_fetch_response(
+        state,
+        reader.feed_id,
+        frames,
+        delivered_cursor,
+        acknowledged_cursor,
+        pacing_max,
+        retry_ms,
+        wants_binary,
+    )
+    .await
+}
+
 async fn reader_fetch(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -11441,6 +12683,12 @@ async fn reader_fetch(
     }
     if !reader.session_active || reader.session_epoch != request.session_epoch {
         return Err(ApiError::bad_request("Reader session is stale or inactive"));
+    }
+    if reader_progress_coordinator_if_ready(&state, reader.reader_id)
+        .await?
+        .is_some()
+    {
+        return reader_fetch_rf3(&state, reader, feed.name, request, wants_binary).await;
     }
     let frontier = resolve_active_reader_frontier(&state, &reader).await;
     if frontier
@@ -11832,24 +13080,26 @@ async fn reader_frontier_report(
         .ok_or_else(|| ApiError::unavailable("Reader Feed is not applied on this Node"))?;
     authorize_namespace(&state, &headers, &feed.name, PermissionAction::Read)?;
     let assignments = read_placement(&state, reader.feed_id, &feed.name).await?;
-    let frontier = resolve_active_reader_frontier(&state, &reader).await;
+    let (ack_map, ack_cursor) = match load_live_reader_progress(&state, &reader, false).await? {
+        Some(live) => (live.acknowledged, live.acknowledged_cursor),
+        None => (
+            resolve_active_reader_frontier(&state, &reader)
+                .await
+                .map(|f| f.acknowledged)
+                .unwrap_or_default(),
+            reader.acknowledged_cursor.clone(),
+        ),
+    };
     let mut ranges = Vec::with_capacity(assignments.len());
     let mut committed_total = 0_u64;
     let mut unacknowledged = 0_u64;
     for assignment in &assignments {
-        // Per-range acknowledged Cursors exist only once the
-        // persisted-frontier fetch path has run (multi-range Beginning
-        // Readers). Single-range Readers stay on the legacy delivered/
-        // acknowledged record-Cursor contract — their acknowledged
-        // Cursor resolves through the same owner index.
-        let cursor = frontier
-            .as_ref()
-            .and_then(|value| value.acknowledged.get(&assignment.range_id))
+        let cursor = ack_map
+            .get(&assignment.range_id)
             .filter(|cursor| !cursor.is_empty())
             .cloned()
             .or_else(|| {
-                reader
-                    .acknowledged_cursor
+                ack_cursor
                     .as_ref()
                     .filter(|cursor| !cursor.is_empty() && !cursor.starts_with("rf1_"))
                     .cloned()
@@ -11904,7 +13154,7 @@ async fn reader_ack(
     Json(request): Json<ReaderAckRequest>,
 ) -> Result<Json<ReaderSessionResponse>, ApiError> {
     authenticate_credential(&state, &headers)?;
-    let reader = reader_when_applied(
+    let mut reader = reader_when_applied(
         &state.control,
         &request.reader,
         state.control_plane.is_some(),
@@ -11912,6 +13162,72 @@ async fn reader_ack(
     .await
     .ok_or_else(|| ApiError::bad_request("Reader does not exist"))?;
     authorize_resource_feed(&state, &headers, reader.feed_id, PermissionAction::Read).await?;
+    if reader_progress_coordinator_if_ready(&state, reader.reader_id)
+        .await?
+        .is_some()
+    {
+        for _ in 0..20 {
+            if reader.session_active && reader.session_epoch == request.session_epoch {
+                break;
+            }
+            if state.control_plane.is_none() || reader.session_epoch > request.session_epoch {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Some(fresh) = state.control.active_reader_by_name(&request.reader).await {
+                reader = fresh;
+            }
+        }
+        if !reader.session_active || reader.session_epoch != request.session_epoch {
+            return Err(ApiError::bad_request("Reader session is stale or inactive"));
+        }
+        for attempt in 0..2u8 {
+            let mut live = load_live_reader_progress(&state, &reader, false)
+                .await?
+                .ok_or_else(|| ApiError::unavailable("Reader progress shard is unavailable"))?;
+            if live.acknowledged_cursor.as_deref() == Some(request.cursor.as_str()) {
+                reader.acknowledged_cursor = live.acknowledged_cursor;
+                reader.delivered_cursor = live.delivered_cursor;
+                break;
+            }
+            if live.delivered_cursor.as_deref() != Some(request.cursor.as_str()) {
+                return Err(ApiError::bad_request(
+                    "Reader acknowledgement must match the latest delivered Cursor",
+                ));
+            }
+            live.acknowledged_cursor = Some(request.cursor.clone());
+            live.acknowledged = live.delivered.clone();
+            let m = build_reader_ack_mutation(
+                &reader,
+                &live,
+                request.session_epoch,
+                request.request_id,
+            );
+            match commit_live_reader_mutation(&state, &live.coordinator, m).await {
+                Ok(c) => {
+                    reader.acknowledged_cursor = c.acknowledged_cursor;
+                    reader.delivered_cursor = c.delivered_cursor;
+                    break;
+                }
+                Err(
+                    crate::reader_progress::ReaderProgressJournalError::Sequence
+                    | crate::reader_progress::ReaderProgressJournalError::Conflict,
+                ) if attempt == 0 => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                Err(e) => return Err(reader_progress_api_error(e)),
+            }
+        }
+        state.reader_pacing.observe_ack(reader.reader_id);
+        record_reader_traffic(
+            &state,
+            reader.reader_id,
+            crate::demand::ReaderTrafficOp::Ack,
+            0,
+        );
+        return Ok(Json(reader_session_response(reader)));
+    }
     let execution = execute_reader_command(
         &state,
         crate::control::Command::AcknowledgeReader {
@@ -11959,9 +13275,13 @@ async fn reader_close(
         request.request_id,
     )
     .await?;
-    let reader: crate::control::ReaderDefinition =
+    let mut reader: crate::control::ReaderDefinition =
         serde_json::from_value(execution.results[0].data.clone())
             .map_err(|error| ApiError::unavailable(error.to_string()))?;
+    if let Ok(Some(live)) = load_live_reader_progress(&state, &reader, false).await {
+        reader.acknowledged_cursor = live.acknowledged_cursor;
+        reader.delivered_cursor = live.delivered_cursor;
+    }
     state.reader_pacing.remove(reader.reader_id);
     record_reader_traffic(
         &state,
@@ -12996,27 +14316,56 @@ fn prior_reader_positions(
     Ok(positions)
 }
 
+async fn load_reader_cutover_inputs(
+    state: &AppState,
+    feed_id: Uuid,
+) -> Result<Vec<(ReaderCutoverSnapshot, ReaderCutoverSnapshot)>, ApiError> {
+    let catalog_snapshots = state.control.active_reader_cutover_snapshots(feed_id).await;
+    let mut pairs = Vec::with_capacity(catalog_snapshots.len());
+    for catalog in catalog_snapshots {
+        let mut live_snap = catalog.clone();
+        if let Some(live) = load_live_reader_progress(state, &catalog.reader, false).await? {
+            live_snap.reader.acknowledged_cursor = live.acknowledged_cursor.clone();
+            live_snap.reader.delivered_cursor = live.delivered_cursor.clone();
+            if live.uses_frontier || !live.acknowledged.is_empty() || !live.delivered.is_empty() {
+                live_snap.frontier = Some(crate::control::ReaderFrontier {
+                    acknowledged: live.acknowledged,
+                    delivered: live.delivered,
+                    previous: live.previous,
+                    last_fetch_limit: live.last_fetch_limit,
+                    last_fetch_retry_after_ms: live.last_fetch_retry_after_ms,
+                    last_fetch_request_id: live.last_fetch_request_id,
+                });
+            }
+        }
+        pairs.push((catalog, live_snap));
+    }
+    Ok(pairs)
+}
+
 fn reader_frontier_translation(
-    snapshot: &ReaderCutoverSnapshot,
+    catalog: &ReaderCutoverSnapshot,
+    live: &ReaderCutoverSnapshot,
     acknowledged: BTreeMap<RangeId, String>,
 ) -> ReaderFrontierTranslation {
     ReaderFrontierTranslation {
-        reader_id: snapshot.reader.reader_id,
-        expected_session_epoch: snapshot.reader.session_epoch,
-        expected_acknowledged_cursor: snapshot.reader.acknowledged_cursor.clone(),
-        expected_delivered_cursor: snapshot.reader.delivered_cursor.clone(),
-        expected_acknowledged: snapshot
+        reader_id: catalog.reader.reader_id,
+        expected_session_epoch: catalog.reader.session_epoch,
+        expected_acknowledged_cursor: catalog.reader.acknowledged_cursor.clone(),
+        expected_delivered_cursor: catalog.reader.delivered_cursor.clone(),
+        expected_acknowledged: catalog
             .frontier
             .as_ref()
             .map(|value| value.acknowledged.clone())
             .unwrap_or_default(),
-        expected_delivered: snapshot
+        expected_delivered: catalog
             .frontier
             .as_ref()
             .map(|value| value.delivered.clone())
             .unwrap_or_default(),
-        expected_has_frontier: snapshot.frontier.is_some(),
+        expected_has_frontier: catalog.frontier.is_some(),
         acknowledged,
+        translated_acknowledged_cursor: live.reader.acknowledged_cursor.clone(),
     }
 }
 
@@ -13036,7 +14385,7 @@ fn bounded_reader_translations(
 }
 
 async fn split_reader_translations(
-    snapshots: &[ReaderCutoverSnapshot],
+    snapshots: &[(ReaderCutoverSnapshot, ReaderCutoverSnapshot)],
     assignments: &[ActiveRangeAssignment],
     plan: &RangeSplitPlan,
     history: &FrozenLineage<'_>,
@@ -13048,8 +14397,8 @@ async fn split_reader_translations(
     }
     let mut cursors = Vec::with_capacity(snapshots.len());
     let mut positions_list = Vec::with_capacity(snapshots.len());
-    for snapshot in snapshots {
-        let positions = prior_reader_positions(snapshot, assignments)?;
+    for (_, live) in snapshots {
+        let positions = prior_reader_positions(live, assignments)?;
         cursors.push(
             positions
                 .get(&plan.source_range_id)
@@ -13069,18 +14418,18 @@ async fn split_reader_translations(
     )
     .await?;
     let mut translations = Vec::with_capacity(snapshots.len());
-    for (snapshot, (mut positions, child)) in snapshots
+    for ((catalog, live), (mut positions, child)) in snapshots
         .iter()
         .zip(positions_list.into_iter().zip(children))
     {
         positions.extend(child);
-        translations.push(reader_frontier_translation(snapshot, positions));
+        translations.push(reader_frontier_translation(catalog, live, positions));
     }
     bounded_reader_translations(translations)
 }
 
 async fn merge_reader_translations(
-    snapshots: &[ReaderCutoverSnapshot],
+    snapshots: &[(ReaderCutoverSnapshot, ReaderCutoverSnapshot)],
     assignments: &[ActiveRangeAssignment],
     plan: &RangeMergePlan,
     left: &FrozenLineage<'_>,
@@ -13093,8 +14442,8 @@ async fn merge_reader_translations(
     }
     let mut pairs = Vec::with_capacity(snapshots.len());
     let mut positions_list = Vec::with_capacity(snapshots.len());
-    for snapshot in snapshots {
-        let positions = prior_reader_positions(snapshot, assignments)?;
+    for (_, live) in snapshots {
+        let positions = prior_reader_positions(live, assignments)?;
         let left_cursor = positions
             .get(&plan.left_range_id)
             .cloned()
@@ -13108,13 +14457,13 @@ async fn merge_reader_translations(
     }
     let cursors = translate_merge_lineage(left, right, &pairs).await?;
     let mut translations = Vec::with_capacity(snapshots.len());
-    for (snapshot, (mut positions, cursor)) in snapshots
+    for ((catalog, live), (mut positions, cursor)) in snapshots
         .iter()
         .zip(positions_list.into_iter().zip(cursors))
     {
         positions.remove(&plan.right_range_id);
         positions.insert(plan.left_range_id, cursor);
-        translations.push(reader_frontier_translation(snapshot, positions));
+        translations.push(reader_frontier_translation(catalog, live, positions));
     }
     bounded_reader_translations(translations)
 }
@@ -13312,10 +14661,13 @@ async fn admin_split_range(
             "RF3 split staging evidence does not match",
         ));
     }
-    let snapshots = state
-        .control
-        .active_reader_cutover_snapshots(plan.feed_id)
-        .await;
+    let snapshots = match load_reader_cutover_inputs(&state, plan.feed_id).await {
+        Ok(snapshots) => snapshots,
+        Err(error) => {
+            unfreeze_split_nodes(&state, &plan, &source_assignment, key).await;
+            return Err(error);
+        }
+    };
     let source_history = FrozenLineage {
         state: &state,
         assignment: &source_assignment,
@@ -13393,13 +14745,13 @@ async fn admin_split_range(
         unfreeze_split_nodes(&state, &plan, &source_assignment, key).await;
         return Err(ApiError::unavailable(error.to_string()));
     }
-    for snapshot in &snapshots {
+    for (snapshot, _) in &snapshots {
         if let Some(fresh) = state
             .control
             .active_reader_by_name(&snapshot.reader.name)
             .await
         {
-            let _ = resolve_active_reader_frontier(&state, &fresh).await;
+            let _ = sync_reader_lifecycle_to_rf3(&state, &fresh, "cutover", false).await;
         }
     }
     // The progress shards are a separate quorum, so committed Subscription
@@ -13999,10 +15351,13 @@ async fn admin_merge_ranges(
             "RF3 merge staging evidence does not match",
         ));
     }
-    let snapshots = state
-        .control
-        .active_reader_cutover_snapshots(plan.feed_id)
-        .await;
+    let snapshots = match load_reader_cutover_inputs(&state, plan.feed_id).await {
+        Ok(snapshots) => snapshots,
+        Err(error) => {
+            unfreeze_merge_nodes(&state, &plan, &left, &right, key).await;
+            return Err(error);
+        }
+    };
     let left_history = FrozenLineage {
         state: &state,
         assignment: &left,
@@ -14087,13 +15442,13 @@ async fn admin_merge_ranges(
         }])
         .await
         .map_err(|error| ApiError::unavailable(error.to_string()))?;
-    for snapshot in &snapshots {
+    for (snapshot, _) in &snapshots {
         if let Some(fresh) = state
             .control
             .active_reader_by_name(&snapshot.reader.name)
             .await
         {
-            let _ = resolve_active_reader_frontier(&state, &fresh).await;
+            let _ = sync_reader_lifecycle_to_rf3(&state, &fresh, "cutover", false).await;
         }
     }
     // Same post-activation apply as the split path: the pending translation
@@ -16454,6 +17809,7 @@ struct AppendLookupCache {
     writers: std::collections::HashMap<String, crate::control::WriterDefinition>,
     feeds: std::collections::HashMap<Uuid, crate::control::FeedDefinition>,
     feeds_by_name: std::collections::HashMap<String, crate::control::FeedDefinition>,
+    schemas: std::collections::HashMap<Uuid, Option<crate::control::FeedSchema>>,
     range_maps: std::collections::HashMap<Uuid, crate::active_range::RangeMap>,
     assignments: std::collections::HashMap<
         crate::active_range::RangeId,
@@ -16514,6 +17870,27 @@ async fn writer_batch_prepare(
         return Err(ApiError::bad_request(
             "key_base64 must contain a non-empty key",
         ));
+    }
+    let schema = match cache.schemas.get(&feed.feed_id) {
+        Some(cached) => cached.as_ref(),
+        None => {
+            let fetched = state.control.effective_feed_schema(feed.feed_id).await;
+            cache
+                .schemas
+                .entry(feed.feed_id)
+                .or_insert(fetched)
+                .as_ref()
+        }
+    };
+    if let Some(schema) = schema {
+        if let Err(violation) =
+            crate::schema::validate_record_against_schema(schema, &request.key, &request.payload)
+        {
+            return Err(ApiError::schema_violation(format!(
+                "Feed {}: {violation}",
+                feed.name
+            )));
+        }
     }
     let range_map = match cache.range_maps.get(&feed.feed_id) {
         Some(map) => map,
@@ -16992,6 +18369,16 @@ async fn writer_session_append_inner(
         return Err(ApiError::bad_request(
             "key_base64 must contain a non-empty key",
         ));
+    }
+    if let Some(schema) = state.control.effective_feed_schema(feed.feed_id).await {
+        if let Err(violation) =
+            crate::schema::validate_record_against_schema(&schema, &request.key, &request.payload)
+        {
+            return Err(ApiError::schema_violation(format!(
+                "Feed {}: {violation}",
+                feed.name
+            )));
+        }
     }
     let (route, _) = state
         .control
@@ -20594,7 +21981,13 @@ async fn read_records(
 #[derive(Serialize)]
 struct NodeMetricsResponse {
     node_id: String,
+    storage_node_id: Option<String>,
+    control_node_id: Option<u64>,
     capacity: u32,
+    capabilities: crate::node::NodeCapabilities,
+    draining: bool,
+    safe_to_remove: bool,
+    role_pressure: crate::demand::RolePressureReading,
     demand: DemandSnapshot,
     storage: StorageStats,
 }
@@ -20602,9 +21995,34 @@ struct NodeMetricsResponse {
 async fn node_metrics(
     State(state): State<AppState>,
 ) -> Result<Json<NodeMetricsResponse>, ApiError> {
+    let control_node_id = match &state.control_plane {
+        Some(cp) => Some(cp.status().await.node_id),
+        None => None,
+    };
+    let (capabilities, draining, safe_to_remove, node_capacity) =
+        if let Some(local_node) = state.storage_node_id.as_ref() {
+            state.control.local_node_role_state(local_node).await
+        } else {
+            (
+                crate::node::NodeCapabilities::all(),
+                false,
+                false,
+                crate::node::NodeCapacity::default(),
+            )
+        };
+    let role_pressure = state.demand.role_pressure(capabilities, &node_capacity);
     Ok(Json(NodeMetricsResponse {
         node_id: state.membership.local().node_id.clone(),
+        storage_node_id: state
+            .storage_node_id
+            .as_ref()
+            .map(|id| id.as_str().to_owned()),
+        control_node_id,
         capacity: state.membership.local().capacity,
+        capabilities,
+        draining,
+        safe_to_remove,
+        role_pressure,
         demand: state.demand.snapshot(),
         storage: state.store.stats().await?,
     }))
@@ -20758,6 +22176,14 @@ impl ApiError {
             status: StatusCode::CONFLICT,
             message: message.into(),
             code: None,
+        }
+    }
+
+    fn schema_violation(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: message.into(),
+            code: Some("schema.violation"),
         }
     }
 }
@@ -32702,6 +34128,436 @@ mod tests {
         assert_eq!(body.as_array().unwrap().len(), 2);
         let _ = app;
     }
+
+    async fn spawn_rf3_reader_test_cluster(
+        directory: &TempDir,
+        seed_records: u64,
+    ) -> (
+        Router,
+        Arc<ControlController>,
+        BTreeMap<
+            StorageNodeId,
+            (
+                Arc<std::sync::atomic::AtomicBool>,
+                tokio::task::JoinHandle<()>,
+            ),
+        >,
+    ) {
+        let (mut base_state, _plane, control, _sub_replica) =
+            internal_replica_test_state(directory).await;
+        base_state.control_plane = None;
+        base_state.progress_authority = control.clone();
+        control
+            .execute("CREATE READER orders.rf3 FROM orders.events; CREATE READER orders.legacy FROM orders.events;")
+            .await
+            .unwrap();
+        let feed = control.active_feed_by_name("orders.events").await.unwrap();
+        let parent = control.active_range_assignment(feed.feed_id).await.unwrap();
+        let desc = ActiveRangeDescriptor {
+            feed_id: feed.feed_id,
+            range_id: parent.range_id,
+            generation: parent.generation,
+            ownership_epoch: parent.ownership_epoch,
+        };
+        let nodes: Vec<StorageNodeId> = ["control-1", "control-2", "control-3"]
+            .into_iter()
+            .map(|n| StorageNodeId::try_new(n).unwrap())
+            .collect();
+        let mut listeners = Vec::new();
+        let mut endpoints = BTreeMap::new();
+        for node in &nodes {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            endpoints.insert(
+                node.clone(),
+                format!("http://{}", listener.local_addr().unwrap()),
+            );
+            listeners.push(listener);
+        }
+        let endpoints = Arc::new(crate::internal_plane::InternalEndpoints::new(
+            endpoints,
+            control.clone(),
+        ));
+        let mut handles = BTreeMap::new();
+        let mut local_rp = None;
+        for ((idx, node), listener) in nodes.iter().enumerate().zip(listeners) {
+            let data_path = directory.path().join(format!("rf3-node-{idx}"));
+            seed_committed_history(&data_path, &desc, seed_records);
+            let rp_replica = Arc::new(
+                crate::reader_progress::FjallReaderProgressReplica::open(
+                    directory.path().join(format!("rp-{idx}")),
+                )
+                .unwrap(),
+            );
+            let rp_service = Arc::new(crate::reader_progress::ReaderProgressReplicaService::new(
+                node.clone(),
+                control.clone(),
+                rp_replica,
+            ));
+            if idx == 0 {
+                local_rp = Some(rp_service.clone());
+            }
+            let mut node_state = base_state.clone();
+            node_state.storage_node_id = Some(node.clone());
+            node_state.control_endpoints = endpoints.clone();
+            node_state.reader_progress = Some(rp_service);
+            node_state.replica_append = Some(Arc::new(ReplicaAppendService::new(
+                data_path,
+                node.clone(),
+                control.clone(),
+            )));
+            let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let alive_mw = alive.clone();
+            let node_router = router(node_state).layer(axum::middleware::from_fn(
+                move |req: Request<Body>, next: axum::middleware::Next| {
+                    let alive = alive_mw.clone();
+                    async move {
+                        if !alive.load(std::sync::atomic::Ordering::SeqCst) {
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        next.run(req).await
+                    }
+                },
+            ));
+            handles.insert(
+                node.clone(),
+                (
+                    alive,
+                    tokio::spawn(async move {
+                        let _ = axum::serve(listener, node_router).await;
+                    }),
+                ),
+            );
+        }
+        base_state.control_endpoints = endpoints;
+        base_state.reader_progress = local_rp;
+        base_state.replica_append = Some(Arc::new(ReplicaAppendService::new(
+            directory.path().join("rf3-node-0"),
+            nodes[0].clone(),
+            control.clone(),
+        )));
+        (router(base_state), control, handles)
+    }
+
+    #[tokio::test]
+    async fn standalone_reader_live_path_uses_rf3_progress_and_recovers_owner() {
+        let directory = TempDir::new().unwrap();
+        let (app, control, mut handles) = spawn_rf3_reader_test_cluster(&directory, 8).await;
+        let post_json = |path: &str, payload: Value| {
+            let app = app.clone();
+            let path = path.to_owned();
+            async move {
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(path)
+                            .header("authorization", "Bearer this-is-a-long-development-api-key")
+                            .header("content-type", "application/json")
+                            .body(Body::from(payload.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let st = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (st, serde_json::from_slice::<Value>(&bytes).unwrap())
+            }
+        };
+        let (st, opened) = post_json(
+            "/v1/readers/open",
+            json!({"request_id": Uuid::new_v4(), "reader": "orders.rf3", "capacity": 2}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{opened}");
+        let epoch = opened["session_epoch"].as_u64().unwrap();
+        let applied_after_open = control.applied_requests_len().await;
+
+        let f1 = Uuid::new_v4();
+        let (st, p1) = post_json(
+            "/v1/readers/fetch",
+            json!({"request_id": f1, "reader": "orders.rf3", "session_epoch": epoch, "limit": 2}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{p1}");
+        let (st, p1_rep) = post_json(
+            "/v1/readers/fetch",
+            json!({"request_id": f1, "reader": "orders.rf3", "session_epoch": epoch, "limit": 2}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{p1_rep}");
+        assert_eq!(p1_rep["delivered_cursor"], p1["delivered_cursor"]);
+        let cur1 = p1["delivered_cursor"].as_str().unwrap().to_owned();
+
+        let (st, ack1) = post_json("/v1/readers/ack", json!({"request_id": Uuid::new_v4(), "reader": "orders.rf3", "session_epoch": epoch, "cursor": cur1})).await;
+        assert_eq!(st, StatusCode::OK, "{ack1}");
+        assert_eq!(ack1["acknowledged_cursor"].as_str(), Some(cur1.as_str()));
+        let (st, p2) = post_json("/v1/readers/fetch", json!({"request_id": Uuid::new_v4(), "reader": "orders.rf3", "session_epoch": epoch, "limit": 2, "ack_cursor": cur1})).await;
+        assert_eq!(st, StatusCode::OK, "{p2}");
+        let cur2 = p2["delivered_cursor"].as_str().unwrap().to_owned();
+        let (st, p3) = post_json("/v1/readers/fetch", json!({"request_id": Uuid::new_v4(), "reader": "orders.rf3", "session_epoch": epoch, "limit": 2, "ack_cursor": cur2})).await;
+        assert_eq!(st, StatusCode::OK, "{p3}");
+        assert_eq!(p3["acknowledged_cursor"].as_str(), Some(cur2.as_str()));
+        assert_eq!(control.applied_requests_len().await, applied_after_open);
+        assert_eq!(
+            control
+                .active_reader_by_name("orders.rf3")
+                .await
+                .unwrap()
+                .acknowledged_cursor,
+            None
+        );
+
+        let (st, report) = post_json("/v1/readers/frontier", json!({"reader": "orders.rf3"})).await;
+        assert_eq!(st, StatusCode::OK, "{report}");
+        assert_eq!(report["committed"].as_u64(), Some(8));
+        assert_eq!(report["unacknowledged"].as_u64(), Some(4));
+
+        // Legacy catalog migration 1-to-1 into RF3 shard (all 3 replicas healthy)
+        control
+            .execute_commands(vec![
+                Command::OpenReaderSession {
+                    reader: "orders.legacy".to_owned(),
+                    capacity: 2,
+                },
+                Command::RecordReaderDelivery {
+                    reader: "orders.legacy".to_owned(),
+                    session_epoch: 1,
+                    cursor: cur1.clone(),
+                    fetch_request_id: Some(Uuid::new_v4()),
+                    fetch_limit: Some(2),
+                    fetch_retry_after_ms: Some(0),
+                },
+                Command::AcknowledgeReader {
+                    reader: "orders.legacy".to_owned(),
+                    session_epoch: 1,
+                    cursor: cur1.clone(),
+                },
+            ])
+            .await
+            .unwrap();
+        let (st, lo) = post_json(
+            "/v1/readers/open",
+            json!({"request_id": Uuid::new_v4(), "reader": "orders.legacy", "capacity": 2}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{lo}");
+        assert_eq!(lo["acknowledged_cursor"].as_str(), Some(cur1.as_str()));
+        let (st, lp) = post_json("/v1/readers/fetch", json!({"request_id": Uuid::new_v4(), "reader": "orders.legacy", "session_epoch": lo["session_epoch"], "limit": 2})).await;
+        assert_eq!(st, StatusCode::OK, "{lp}");
+        assert_eq!(lp["records"][0]["cursor"], p2["records"][0]["cursor"]);
+
+        // Kill shard owner -> verify automatic owner recovery & continued ack/reopen on 2/3 quorum
+        let r_def = control.active_reader_by_name("orders.rf3").await.unwrap();
+        let before = control
+            .active_reader_progress_assignment_by_id(r_def.reader_id)
+            .await
+            .unwrap();
+        let (alive, h) = handles.remove(&before.owner).unwrap();
+        alive.store(false, std::sync::atomic::Ordering::SeqCst);
+        h.abort();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let cur3 = p3["delivered_cursor"].as_str().unwrap().to_owned();
+        let (st, ack3) = post_json("/v1/readers/ack", json!({"request_id": Uuid::new_v4(), "reader": "orders.rf3", "session_epoch": epoch, "cursor": cur3})).await;
+        assert_eq!(st, StatusCode::OK, "{ack3}");
+        let after = control
+            .active_reader_progress_assignment_by_id(r_def.reader_id)
+            .await
+            .unwrap();
+        assert_ne!(after.owner, before.owner);
+        assert_eq!(after.ownership_epoch, before.ownership_epoch + 1);
+
+        let (st, reopened) = post_json(
+            "/v1/readers/open",
+            json!({"request_id": Uuid::new_v4(), "reader": "orders.rf3", "capacity": 4}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{reopened}");
+        assert_eq!(
+            reopened["acknowledged_cursor"].as_str(),
+            Some(cur3.as_str())
+        );
+
+        for (_, (_, h)) in handles {
+            h.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn schema_admission_enforces_feed_writer_and_state_store_mutations() {
+        let directory = TempDir::new().unwrap();
+        let (app, control, handles) = spawn_rf3_reader_test_cluster(&directory, 0).await;
+        control
+            .execute_commands(vec![
+                Command::CreateWriter {
+                    name: "orders.writer".to_owned(),
+                    feed: "orders.events".to_owned(),
+                },
+                Command::OpenWriterSession {
+                    writer: "orders.writer".to_owned(),
+                },
+                Command::SetSchema {
+                    scope: crate::control::PolicyScope::Feed {
+                        name: "orders.events".to_owned(),
+                    },
+                    schema: crate::control::FeedSchema {
+                        key: Some(crate::control::SchemaDecl {
+                            format: "text".to_owned(),
+                            subject: None,
+                            definition: None,
+                        }),
+                        value: Some(crate::control::SchemaDecl {
+                            format: "jsonschema".to_owned(),
+                            subject: Some("order-v1".to_owned()),
+                            definition: Some(
+                                r#"{"type":"object","required":["order_id","amount"],"properties":{"order_id":{"type":"string"},"amount":{"type":"number","minimum":0}}}"#.to_owned(),
+                            ),
+                        }),
+                    },
+                },
+                Command::SetSchema {
+                    scope: crate::control::PolicyScope::Domain {
+                        name: "orders".to_owned(),
+                    },
+                    schema: crate::control::FeedSchema {
+                        key: Some(crate::control::SchemaDecl {
+                            format: "text".to_owned(),
+                            subject: None,
+                            definition: None,
+                        }),
+                        value: Some(crate::control::SchemaDecl {
+                            format: "json".to_owned(),
+                            subject: None,
+                            definition: None,
+                        }),
+                    },
+                },
+                Command::DefineStateStore {
+                    name: "orders.manual".to_owned(),
+                    source: crate::control::StateStoreSourceRequest::Manual,
+                    named_keys: vec![],
+                },
+            ])
+            .await
+            .unwrap();
+
+        let post_json = |path: &str, payload: Value| {
+            let app = app.clone();
+            let path = path.to_owned();
+            async move {
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(path)
+                            .header("authorization", "Bearer this-is-a-long-development-api-key")
+                            .header("content-type", "application/json")
+                            .body(Body::from(payload.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let st = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (st, serde_json::from_slice::<Value>(&bytes).unwrap())
+            }
+        };
+
+        // Single append: invalid JSON rejected with 400 + schema.violation
+        let (st, bad) = post_json(
+            "/v1/writers/append",
+            json!({
+                "request_id": Uuid::new_v4(),
+                "writer": "orders.writer",
+                "session_epoch": 1,
+                "key_base64": STANDARD.encode(b"ord-1"),
+                "payload_base64": STANDARD.encode(b"not-json"),
+                "event_time_ns": "1700000000000000000"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(bad["code"], "schema.violation");
+
+        // Batch append: missing required property rejected with 400 + schema.violation
+        let (st, bad_batch) = post_json(
+            "/v1/writers/append-batch",
+            json!({
+                "records": [{
+                    "request_id": Uuid::new_v4(),
+                    "writer": "orders.writer",
+                    "session_epoch": 1,
+                    "key_base64": STANDARD.encode(b"ord-1"),
+                    "payload_base64": STANDARD.encode(br#"{"order_id":"o1"}"#),
+                    "event_time_ns": "1700000000000000000"
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_batch}");
+        assert_eq!(bad_batch["code"], "schema.violation");
+
+        // Batch append: invalid UTF-8 key rejected with 400 + schema.violation
+        let (st, bad_key) = post_json(
+            "/v1/writers/append-batch",
+            json!({
+                "records": [{
+                    "request_id": Uuid::new_v4(),
+                    "writer": "orders.writer",
+                    "session_epoch": 1,
+                    "key_base64": STANDARD.encode([0xff_u8, 0xfe]),
+                    "payload_base64": STANDARD.encode(br#"{"order_id":"o1","amount":12}"#),
+                    "event_time_ns": "1700000000000000000"
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_key}");
+        assert_eq!(bad_key["code"], "schema.violation");
+
+        // Valid single & batch appends are admitted (and proceed past schema validation).
+        let (st, ok_append) = post_json(
+            "/v1/writers/append",
+            json!({
+                "request_id": Uuid::new_v4(),
+                "writer": "orders.writer",
+                "session_epoch": 1,
+                "key_base64": STANDARD.encode(b"ord-1"),
+                "payload_base64": STANDARD.encode(br#"{"order_id":"o1","amount":42.5}"#),
+                "event_time_ns": "1700000000000000000"
+            }),
+        )
+        .await;
+        assert_ne!(
+            ok_append.get("code").and_then(Value::as_str),
+            Some("schema.violation"),
+            "{st} {ok_append}"
+        );
+
+        // Manual StateStore PutRow: non-JSON payload violates Domain JSON schema.
+        let (st, bad_store) = post_json(
+            "/v1/state-stores/mutate",
+            json!({
+                "store": "orders.manual",
+                "mutation_id": Uuid::new_v4(),
+                "op": {
+                    "kind": "put_row",
+                    "key_base64": STANDARD.encode(b"k1"),
+                    "payload_base64": STANDARD.encode(b"plain-text-not-json")
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_store}");
+        assert_eq!(bad_store["code"], "schema.violation");
+
+        for (_, (_, h)) in handles {
+            h.abort();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -32735,5 +34591,141 @@ mod error_code_tests {
             rejection_code("Reader acknowledgement exists but mismatched"),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn client_tls_listener_serves_https_rejects_plaintext_and_hot_reloads_certs() {
+        use crate::{api::ClientTlsServer, config::ClientTlsConfig};
+        use axum::{routing::get, Json, Router};
+        use std::{sync::Arc, time::Duration};
+        use tokio::sync::watch;
+        let dir = tempfile::tempdir().unwrap();
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params =
+            rcgen::CertificateParams::new(vec!["whitewater-client-ca".to_owned()]).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_pem = ca_cert.pem();
+
+        let mint_server_cert = |serial: u64| {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut params =
+                rcgen::CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
+                    .unwrap();
+            params.serial_number = Some(serial.into());
+            params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+            let cert = params.signed_by(&key, &ca_cert, &ca_key).unwrap();
+            (
+                cert.pem(),
+                key.serialize_pem(),
+                *blake3::hash(cert.der().as_ref()).as_bytes(),
+            )
+        };
+
+        let (cert1_pem, key1_pem, fp1) = mint_server_cert(101);
+        let cert_path = dir.path().join("client.crt");
+        let key_path = dir.path().join("client.key");
+        std::fs::write(&cert_path, &cert1_pem).unwrap();
+        std::fs::write(&key_path, &key1_pem).unwrap();
+
+        let server = ClientTlsServer::from_config(&ClientTlsConfig {
+            cert_path: cert_path.clone(),
+            key_path: key_path.clone(),
+            ca_path: None,
+            reload_interval: Duration::from_millis(50),
+        })
+        .await
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/health",
+            get(|| async { Json(serde_json::json!({"status": "ok"})) }),
+        );
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let reload_handle = server.clone();
+        let task = tokio::spawn(async move { server.serve(listener, app, shutdown_rx).await });
+
+        let http_client = reqwest::Client::builder()
+            .add_root_certificate(reqwest::Certificate::from_pem(ca_pem.as_bytes()).unwrap())
+            .build()
+            .unwrap();
+        let resp = http_client
+            .get(format!("https://127.0.0.1:{}/health", addr.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["status"], "ok");
+
+        // Plaintext HTTP against the TLS port must be rejected.
+        assert!(reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{}/health", addr.port()))
+            .send()
+            .await
+            .is_err());
+
+        // Verify peer leaf fingerprint via tokio-rustls client before rotation.
+        let probe_leaf_fp = || {
+            let ca_pem = ca_pem.clone();
+            async move {
+                use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
+                let mut roots = rustls::RootCertStore::empty();
+                for ca in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
+                    roots.add(ca.unwrap()).unwrap();
+                }
+                let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+                    rustls::crypto::ring::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+                let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+                let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let tls = connector
+                    .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                    .await
+                    .unwrap();
+                let leaf = tls
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .unwrap()
+                    .first()
+                    .unwrap();
+                *blake3::hash(leaf.as_ref()).as_bytes()
+            }
+        };
+        assert_eq!(probe_leaf_fp().await, fp1);
+
+        // Corrupt cert write must fail reload while keeping cert1 serving.
+        std::fs::write(&cert_path, b"not-a-valid-pem").unwrap();
+        assert!(reload_handle.reload().await.is_err());
+        assert_eq!(probe_leaf_fp().await, fp1);
+
+        // Write rotated cert2 and let hot-reload swap atomically.
+        let (cert2_pem, key2_pem, fp2) = mint_server_cert(202);
+        assert_ne!(fp1, fp2);
+        std::fs::write(&cert_path, &cert2_pem).unwrap();
+        std::fs::write(&key_path, &key2_pem).unwrap();
+        let mut rotated = false;
+        for _ in 0..30 {
+            if probe_leaf_fp().await == fp2 {
+                rotated = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(
+            rotated,
+            "native client TLS listener did not hot-reload rotated certificate"
+        );
+
+        let _ = shutdown_tx.send(true);
+        task.await.unwrap().unwrap();
     }
 }

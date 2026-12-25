@@ -1393,6 +1393,7 @@ async fn split_and_merge_install_reader_translations_and_fence_stale_sessions() 
             (left_range, "ack-cursor-1".to_owned()),
             (right_range, String::new()),
         ]),
+        translated_acknowledged_cursor: None,
     };
     let metrics_translation = ReaderFrontierTranslation {
         reader_id: metrics.reader_id,
@@ -1403,6 +1404,7 @@ async fn split_and_merge_install_reader_translations_and_fence_stale_sessions() 
         expected_delivered: BTreeMap::new(),
         expected_has_frontier: false,
         acknowledged: BTreeMap::from([(left_range, String::new()), (right_range, String::new())]),
+        translated_acknowledged_cursor: None,
     };
 
     // An incomplete cutover cannot activate: every active Reader needs a translation.
@@ -1533,6 +1535,7 @@ async fn split_and_merge_install_reader_translations_and_fence_stale_sessions() 
         expected_delivered: split_acknowledged,
         expected_has_frontier: true,
         acknowledged: BTreeMap::from([(merged_range, "ack-cursor-1".to_owned())]),
+        translated_acknowledged_cursor: None,
     };
     let metrics_merge = ReaderFrontierTranslation {
         reader_id: metrics.reader_id,
@@ -1543,6 +1546,7 @@ async fn split_and_merge_install_reader_translations_and_fence_stale_sessions() 
         expected_delivered: BTreeMap::new(),
         expected_has_frontier: false,
         acknowledged: BTreeMap::from([(merged_range, String::new())]),
+        translated_acknowledged_cursor: None,
     };
     let merge_activated = control
         .execute_commands(vec![Command::ActivateActiveRangeMerge {

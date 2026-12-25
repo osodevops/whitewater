@@ -403,6 +403,7 @@ async fn committed_right_hand_records_stage_identically_on_all_replicas() {
                 (source_assignment.range_id, "cursor-1".to_owned()),
                 (plan.right_assignment.range_id, "cursor-2".to_owned()),
             ]),
+            translated_acknowledged_cursor: None,
         }],
     };
     let final_boundary = orchestrate_split_cutover(
@@ -518,6 +519,7 @@ async fn committed_right_hand_records_stage_identically_on_all_replicas() {
                 ]),
                 expected_has_frontier: true,
                 acknowledged: BTreeMap::from([(merge_plan.left_range_id, "cursor-2".to_owned())]),
+                translated_acknowledged_cursor: None,
             }],
             subscription_translations: Vec::new(),
         }])

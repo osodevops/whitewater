@@ -164,18 +164,123 @@ def poll_fleet(endpoints: list[str], api_key: str) -> list[NodeObservation]:
     return observations
 
 
+def post_json(url: str, api_key: str, payload: dict[str, Any]) -> dict[str, Any]:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def evaluate_via_server(
+    endpoints: list[str],
+    api_key: str,
+    obs: list[NodeObservation],
+    policy: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    payload: dict[str, Any] = {"nodes": [dataclasses.asdict(n) for n in obs]}
+    if policy is not None:
+        payload["policy"] = policy
+    last_err: Exception | None = None
+    for ep in endpoints:
+        try:
+            res = post_json(f"{ep.rstrip('/')}/v1/admin/autoscale/evaluate", api_key, payload)
+            return list(res.get("decisions", []))
+        except Exception as err:
+            last_err = err
+    raise RuntimeError(f"all endpoints failed autoscale evaluate: {last_err}")
+
+
+def wcl_exec(endpoints: list[str], api_key: str, script: str) -> list[Any]:
+    import uuid
+    last_err: Exception | None = None
+    req_id = str(uuid.uuid4())
+    for ep in endpoints:
+        try:
+            res = post_json(
+                f"{ep.rstrip('/')}/v1/admin/wcl",
+                api_key,
+                {"request_id": req_id, "script": script},
+            )
+            return [item["data"] for item in res.get("results", [])]
+        except Exception as err:
+            last_err = err
+    raise RuntimeError(f"WCL failed ({script}): {last_err}")
+
+
+def drain_and_retire_storage_node(
+    endpoints: list[str], api_key: str, node_id: str, timeout_s: float = 120.0
+) -> bool:
+    wcl_exec(endpoints, api_key, f"DRAIN STORAGE NODE {node_id};")
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        plan = wcl_exec(endpoints, api_key, f"INSPECT DRAIN FOR STORAGE NODE {node_id};")[0]
+        if (plan.get("ready_to_retire") or plan.get("safe_to_remove")):
+            wcl_exec(endpoints, api_key, f"RETIRE STORAGE NODE {node_id};")
+            return True
+        time.sleep(1.0)
+    return False
+
+
+def actuate_decisions(
+    decisions: list[dict[str, Any]],
+    endpoints: list[str],
+    api_key: str,
+    scale_out_cmd: str | None,
+    scale_in_cmd: str | None,
+) -> list[dict[str, Any]]:
+    import subprocess
+    actuated: list[dict[str, Any]] = []
+    for dec in decisions:
+        action = dec.get("action")
+        role = dec.get("role", "storage")
+        if action == "scale_out" and scale_out_cmd:
+            cmd = scale_out_cmd.format(
+                role=role,
+                target_nodes=dec.get("target_nodes", 0),
+                current_nodes=dec.get("current_nodes", 0),
+            )
+            proc = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+            actuated.append({"action": "scale_out", "role": role, "cmd": cmd, "returncode": proc.returncode})
+        elif action == "scale_in" and scale_in_cmd:
+            node_id = dec.get("candidate_node_id")
+            if not node_id:
+                continue
+            if dec.get("requires_storage_drain"):
+                if not drain_and_retire_storage_node(endpoints, api_key, node_id):
+                    actuated.append({"action": "scale_in_aborted", "role": role, "node_id": node_id})
+                    continue
+            cmd = scale_in_cmd.format(
+                role=role,
+                node_id=node_id,
+                target_nodes=dec.get("target_nodes", 0),
+                current_nodes=dec.get("current_nodes", 0),
+            )
+            proc = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+            actuated.append({"action": "scale_in", "role": role, "node_id": node_id, "cmd": cmd, "returncode": proc.returncode})
+    return actuated
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="External role-aware Whitewater autoscaler")
     ap.add_argument("--endpoints", required=True, help="Comma-separated Node HTTP URLs")
     ap.add_argument("--api-key", default="dev-admin-key")
     ap.add_argument("--interval", type=float, default=5.0)
     ap.add_argument("--once", action="store_true")
+    ap.add_argument("--use-server-evaluator", action="store_true")
+    ap.add_argument("--scale-out-cmd", default=None)
+    ap.add_argument("--scale-in-cmd", default=None)
     args = ap.parse_args()
     eps = [e.strip() for e in args.endpoints.split(",") if e.strip()]
     scaler = ExternalAutoscaler()
     while True:
         obs = poll_fleet(eps, args.api_key)
-        print(json.dumps({"nodes": len(obs), "decisions": scaler.evaluate(obs)}))
+        decisions = evaluate_via_server(eps, args.api_key, obs) if args.use_server_evaluator else scaler.evaluate(obs)
+        actuated = actuate_decisions(decisions, eps, args.api_key, args.scale_out_cmd, args.scale_in_cmd)
+        print(json.dumps({"nodes": len(obs), "decisions": decisions, "actuated": actuated}))
         sys.stdout.flush()
         if args.once:
             return 0

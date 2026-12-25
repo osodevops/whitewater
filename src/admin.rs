@@ -22,6 +22,7 @@ use crate::{
 
 pub const ADMIN_API_KEY_ENV: &str = "WHITEWATER_ADMIN_API_KEY";
 pub const CLIENT_API_KEY_ENV: &str = "WHITEWATER_API_KEY";
+pub const TLS_CA_CERT_ENV: &str = "WHITEWATER_TLS_CA_CERT";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WclRequest {
@@ -335,11 +336,43 @@ pub enum AdminClientError {
 
 impl AdminClient {
     pub fn new(endpoint: impl Into<String>, api_key: impl Into<String>) -> Self {
+        let http = env::var(TLS_CA_CERT_ENV)
+            .ok()
+            .filter(|path| !path.trim().is_empty())
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|pem| reqwest::Certificate::from_pem(&pem).ok())
+            .and_then(|cert| {
+                reqwest::Client::builder()
+                    .add_root_certificate(cert)
+                    .build()
+                    .ok()
+            })
+            .unwrap_or_default();
+        Self::with_http_client(endpoint, api_key, http)
+    }
+
+    pub fn with_http_client(
+        endpoint: impl Into<String>,
+        api_key: impl Into<String>,
+        http: reqwest::Client,
+    ) -> Self {
         Self {
             endpoint: endpoint.into().trim_end_matches('/').to_owned(),
             api_key: api_key.into(),
-            http: reqwest::Client::new(),
+            http,
         }
+    }
+
+    pub fn from_ca_pem(
+        endpoint: impl Into<String>,
+        api_key: impl Into<String>,
+        ca_pem: &[u8],
+    ) -> anyhow::Result<Self> {
+        let cert = reqwest::Certificate::from_pem(ca_pem)?;
+        let http = reqwest::Client::builder()
+            .add_root_certificate(cert)
+            .build()?;
+        Ok(Self::with_http_client(endpoint, api_key, http))
     }
 
     pub async fn execute_wcl(

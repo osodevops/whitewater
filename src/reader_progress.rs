@@ -131,6 +131,16 @@ pub struct ReaderProgressMutation {
     pub last_fetch_retry_after_ms: u64,
     #[serde(default)]
     pub last_fetch_request_id: Option<Uuid>,
+    #[serde(default)]
+    pub delivered_cursor: Option<String>,
+    #[serde(default)]
+    pub acknowledged_cursor: Option<String>,
+    #[serde(default)]
+    pub previous_cursor: Option<String>,
+    #[serde(default)]
+    pub uses_frontier: bool,
+    #[serde(default)]
+    pub seek_generation: u64,
 }
 
 impl ReaderProgressMutation {
@@ -146,7 +156,7 @@ impl ReaderProgressMutation {
         Ok(*blake3::hash(&bytes).as_bytes())
     }
 
-    fn same_identity(&self, other: &ReaderProgressMutation) -> bool {
+    pub fn same_identity(&self, other: &ReaderProgressMutation) -> bool {
         self.reader_id == other.reader_id
             && self.feed_id == other.feed_id
             && self.sequence == other.sequence
@@ -160,16 +170,23 @@ impl ReaderProgressMutation {
             && self.last_fetch_limit == other.last_fetch_limit
             && self.last_fetch_retry_after_ms == other.last_fetch_retry_after_ms
             && self.last_fetch_request_id == other.last_fetch_request_id
+            && self.delivered_cursor == other.delivered_cursor
+            && self.acknowledged_cursor == other.acknowledged_cursor
+            && self.previous_cursor == other.previous_cursor
+            && self.uses_frontier == other.uses_frontier
+            && self.seek_generation == other.seek_generation
     }
 
     /// Bounds shared by prepare and adopt so neither path admits a row the
     /// other would refuse.
     fn bounds_ok(&self) -> bool {
         let positions_ok = |map: &BTreeMap<RangeId, String>| {
-            map.len() <= READER_PROGRESS_MAX_RANGES
-                && map
-                    .values()
-                    .all(|value| !value.is_empty() && value.len() <= 256)
+            map.len() <= READER_PROGRESS_MAX_RANGES && map.values().all(|value| value.len() <= 256)
+        };
+        let opt_cursor_ok = |value: &Option<String>| {
+            value
+                .as_ref()
+                .is_none_or(|cursor| !cursor.is_empty() && cursor.len() <= 256)
         };
         self.ownership_epoch != 0
             && self.sequence != 0
@@ -179,10 +196,10 @@ impl ReaderProgressMutation {
             && positions_ok(&self.acknowledged)
             && positions_ok(&self.delivered)
             && positions_ok(&self.previous)
-            && self
-                .expected_cursor
-                .as_ref()
-                .is_none_or(|expected| !expected.is_empty() && expected.len() <= 256)
+            && opt_cursor_ok(&self.expected_cursor)
+            && opt_cursor_ok(&self.delivered_cursor)
+            && opt_cursor_ok(&self.acknowledged_cursor)
+            && opt_cursor_ok(&self.previous_cursor)
     }
 }
 
@@ -952,6 +969,88 @@ impl ReaderProgressCoordinator {
         }
     }
 
+    pub fn assignment(&self) -> &ReaderProgressAssignment {
+        &self.assignment
+    }
+
+    pub fn recovered_committed(
+        evidence: &[(crate::active_range::StorageNodeId, ReaderProgressInspection)],
+    ) -> Result<Option<ReaderProgressMutation>, ReaderProgressJournalError> {
+        if evidence.len() < 2 {
+            return Err(ReaderProgressJournalError::NoQuorum);
+        }
+        let mut best: Option<ReaderProgressMutation> = None;
+        for (_, inspection) in evidence {
+            let Some(candidate) = &inspection.committed else {
+                continue;
+            };
+            match &best {
+                None => best = Some(candidate.clone()),
+                Some(current) if current.same_identity(candidate) => {}
+                Some(current) => match candidate.sequence.cmp(&current.sequence) {
+                    std::cmp::Ordering::Greater => best = Some(candidate.clone()),
+                    std::cmp::Ordering::Equal => return Err(ReaderProgressJournalError::Conflict),
+                    std::cmp::Ordering::Less => {}
+                },
+            }
+        }
+        let mut residue: Option<(ReaderProgressMutation, usize)> = None;
+        let mut divergent = false;
+        for (_, inspection) in evidence {
+            if let Some(prepared) = &inspection.prepared {
+                match &residue {
+                    Some((existing, count)) if existing.same_identity(prepared) => {
+                        residue = Some((existing.clone(), count + 1));
+                    }
+                    Some(_) => divergent = true,
+                    None => residue = Some((prepared.clone(), 1)),
+                }
+            }
+        }
+        if !divergent {
+            if let Some((prepared, holders)) = residue {
+                let expected_seq = best.as_ref().map_or(1, |row| row.sequence + 1);
+                if holders >= 2 && prepared.sequence == expected_seq {
+                    best = Some(prepared);
+                }
+            }
+        }
+        Ok(best)
+    }
+
+    pub fn recovery_owner(
+        &self,
+        evidence: &[(crate::active_range::StorageNodeId, ReaderProgressInspection)],
+        recovered: Option<&ReaderProgressMutation>,
+    ) -> Result<crate::active_range::StorageNodeId, ReaderProgressJournalError> {
+        let reachable = |node: &crate::active_range::StorageNodeId| {
+            evidence.iter().any(|(member, _)| member == node)
+        };
+        let holds = |node: &crate::active_range::StorageNodeId| {
+            evidence.iter().any(|(member, inspection)| {
+                member == node
+                    && match (inspection.committed.as_ref(), recovered) {
+                        (Some(committed), Some(recovered)) => committed.same_identity(recovered),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            })
+        };
+        self.assignment
+            .replicas
+            .iter()
+            .find(|node| *node != &self.assignment.owner && reachable(node) && holds(node))
+            .or_else(|| {
+                self.assignment
+                    .replicas
+                    .iter()
+                    .find(|node| *node != &self.assignment.owner && reachable(node))
+            })
+            .or_else(|| self.assignment.replicas.iter().find(|node| reachable(node)))
+            .cloned()
+            .ok_or(ReaderProgressJournalError::NoQuorum)
+    }
+
     pub async fn read_committed(
         &self,
     ) -> Result<Option<ReaderProgressMutation>, ReaderProgressJournalError> {
@@ -1353,6 +1452,68 @@ impl ReaderProgressCoordinator {
 
     /// Synchronize replicas at the current assignment epoch, healing any
     /// replica that lagged behind a committed mutation or cutover.
+    pub async fn adopt_recovered_quorum(
+        &self,
+        committed: Option<ReaderProgressMutation>,
+    ) -> Result<usize, ReaderProgressJournalError> {
+        let stamped = committed.map(|mut row| {
+            row.ownership_epoch = self.assignment.ownership_epoch;
+            row
+        });
+        let replies = futures_util::future::join_all(self.assignment.replicas.iter().map(|node| {
+            let stamped = stamped.clone();
+            async move {
+                let mut attempts = 0u8;
+                loop {
+                    match self
+                        .transport
+                        .adopt(
+                            node,
+                            self.assignment.reader_id,
+                            self.assignment.ownership_epoch,
+                            stamped.clone(),
+                        )
+                        .await
+                    {
+                        Ok(reply) => return Ok(reply),
+                        Err(ReaderProgressJournalError::Unavailable) => {
+                            return Err(ReaderProgressJournalError::Unavailable)
+                        }
+                        Err(error) if lagging_witness(&error) && attempts < 5 => {
+                            attempts += 1;
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+        }))
+        .await;
+        let mut adopted = 0usize;
+        let mut owner_adopted = false;
+        for (node, reply) in self.assignment.replicas.iter().zip(replies) {
+            match reply {
+                Ok(reply)
+                    if reply.replica == *node
+                        && reply.reader_id == self.assignment.reader_id
+                        && reply.ownership_epoch == self.assignment.ownership_epoch =>
+                {
+                    adopted += 1;
+                    if node == &self.assignment.owner {
+                        owner_adopted = true;
+                    }
+                }
+                Ok(_) => return Err(ReaderProgressJournalError::InvalidAssignment),
+                Err(error) if lagging_witness(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if adopted < 2 || !owner_adopted {
+            return Err(ReaderProgressJournalError::NoQuorum);
+        }
+        Ok(adopted)
+    }
+
     pub async fn synchronize_placement(
         &self,
         _feed_id: Uuid,
@@ -1401,6 +1562,20 @@ pub struct HttpReaderProgressTransport {
 }
 
 impl HttpReaderProgressTransport {
+    pub fn with_client(
+        assignment: ReaderProgressAssignment,
+        endpoints: impl Into<crate::internal_plane::InternalEndpoints>,
+        key: Option<String>,
+        client: reqwest::Client,
+    ) -> Self {
+        Self {
+            assignment,
+            endpoints: endpoints.into(),
+            key,
+            client,
+        }
+    }
+
     pub fn new(
         assignment: ReaderProgressAssignment,
         endpoints: impl Into<crate::internal_plane::InternalEndpoints>,
@@ -1667,6 +1842,11 @@ mod tests {
             last_fetch_limit: 100,
             last_fetch_retry_after_ms: 0,
             last_fetch_request_id: None,
+            delivered_cursor: Some(format!("cursor-{sequence}")),
+            acknowledged_cursor: None,
+            previous_cursor: None,
+            uses_frontier: true,
+            seek_generation: 0,
         }
     }
 
@@ -1812,11 +1992,12 @@ mod tests {
                 .iter()
                 .find(|(node, _)| node == replica)
                 .ok_or(ReaderProgressJournalError::InvalidAssignment)?;
+            let ownership_epoch = mutation.ownership_epoch;
             let result = scripted.replica.prepare(mutation)?;
             Ok(ReaderReplicaReply {
                 replica: scripted.node.clone(),
                 reader_id: result.reader_id,
-                ownership_epoch: 1,
+                ownership_epoch,
                 result,
             })
         }
@@ -1836,7 +2017,7 @@ mod tests {
             Ok(ReaderReplicaReply {
                 replica: scripted.node.clone(),
                 reader_id: result.reader_id,
-                ownership_epoch: 1,
+                ownership_epoch: result.ownership_epoch,
                 result,
             })
         }
@@ -1981,5 +2162,103 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(synced.same_identity(&acked));
+    }
+
+    #[tokio::test]
+    async fn abandoned_single_replica_prepare_and_lagging_follower_heal_on_epoch_ratchet() {
+        let dir = tempfile::tempdir().unwrap();
+        let reader_id = Uuid::from_u128(1);
+        let feed_id = Uuid::from_u128(2);
+        let r1 = FjallReaderProgressReplica::open(dir.path().join("r0")).unwrap();
+        let r2 = FjallReaderProgressReplica::open(dir.path().join("r1")).unwrap();
+        let r3 = FjallReaderProgressReplica::open(dir.path().join("r2")).unwrap();
+        let nodes = vec![
+            (
+                node("control-1"),
+                ScriptedReplica {
+                    replica: r1,
+                    node: node("control-1"),
+                },
+            ),
+            (
+                node("control-2"),
+                ScriptedReplica {
+                    replica: r2,
+                    node: node("control-2"),
+                },
+            ),
+            (
+                node("control-3"),
+                ScriptedReplica {
+                    replica: r3,
+                    node: node("control-3"),
+                },
+            ),
+        ];
+        let replicas = crate::active_range::ReplicaSet::try_new([
+            node("control-1"),
+            node("control-2"),
+            node("control-3"),
+        ])
+        .unwrap();
+        let transport = std::sync::Arc::new(Fanout { nodes });
+        let assign1 =
+            ReaderProgressAssignment::try_new(reader_id, node("control-1"), replicas.clone(), 1)
+                .unwrap();
+        let coord1 = ReaderProgressCoordinator::new(assign1, transport.clone());
+
+        let m1 = mutation(reader_id, feed_id, 1, 100);
+        coord1.apply(m1.clone()).await.unwrap();
+        let m2 = mutation(reader_id, feed_id, 2, 200);
+        let v1 = transport.nodes[0].1.replica.prepare(m2.clone()).unwrap();
+        let v3 = transport.nodes[2].1.replica.prepare(m2.clone()).unwrap();
+        let ev2 = ReaderCommitEvidence {
+            reader_id,
+            request_id: m2.request_id,
+            votes: [
+                (node("control-1"), v1.digest),
+                (node("control-3"), v3.digest),
+            ],
+        };
+        transport.nodes[0]
+            .1
+            .replica
+            .commit_with_quorum(ev2.clone())
+            .unwrap();
+        transport.nodes[2]
+            .1
+            .replica
+            .commit_with_quorum(ev2)
+            .unwrap();
+
+        let abandoned = mutation(reader_id, feed_id, 3, 300);
+        transport.nodes[0].1.replica.prepare(abandoned).unwrap();
+
+        let mut m3 = mutation(reader_id, feed_id, 3, 301);
+        assert!(matches!(
+            coord1.apply(m3.clone()).await,
+            Err(ReaderProgressJournalError::Sequence)
+        ));
+        assert!(coord1.settle_stranded_prepare().await.unwrap().is_none());
+
+        let evidence = coord1.inspect_evidence().await.unwrap();
+        let recovered = ReaderProgressCoordinator::recovered_committed(&evidence).unwrap();
+        assert!(recovered.as_ref().unwrap().same_identity(&m2));
+        let next_owner = coord1
+            .recovery_owner(&evidence, recovered.as_ref())
+            .unwrap();
+        let assign2 =
+            ReaderProgressAssignment::try_new(reader_id, next_owner, replicas, 2).unwrap();
+        let coord2 = ReaderProgressCoordinator::new(assign2, transport.clone());
+        assert_eq!(coord2.adopt_recovered_quorum(recovered).await.unwrap(), 3);
+
+        m3.ownership_epoch = 2;
+        assert_eq!(coord2.apply(m3.clone()).await.unwrap().len(), 3);
+        assert!(coord2
+            .read_committed()
+            .await
+            .unwrap()
+            .unwrap()
+            .same_identity(&m3));
     }
 }

@@ -26,5 +26,5 @@ VOLUME ["/var/lib/whitewater"]
 ENV WHITEWATER_BIND_ADDR=0.0.0.0:7070 \
     WHITEWATER_DATA_DIR=/var/lib/whitewater \
     RUST_LOG=whitewater=info,tower_http=info
-HEALTHCHECK --interval=5s --timeout=2s --start-period=5s --retries=12 CMD ["curl", "--fail", "--silent", "http://127.0.0.1:7070/health"]
+HEALTHCHECK --interval=5s --timeout=2s --start-period=5s --retries=12 CMD ["sh", "-c", "if [ -n \"$WHITEWATER_CLIENT_TLS_CERT\" ]; then curl --fail --silent -k https://127.0.0.1:7070/health; else curl --fail --silent http://127.0.0.1:7070/health; fi"]
 ENTRYPOINT ["/usr/local/bin/whitewater"]

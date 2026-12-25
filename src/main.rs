@@ -23,10 +23,10 @@ use whitewater::{
     admin::AdminAuthenticator,
     api::{
         internal_mtls_router, router, AdminDrainDriver, AppState, CatalogCommitProofSink,
-        InternalMtlsMaterial, SubscriptionTlsServer,
+        ClientTlsServer, InternalMtlsMaterial, SubscriptionTlsServer,
     },
     autoscale::AutoscaleController,
-    config::NodeConfig,
+    config::{KmsConfig, NodeConfig},
     control::{CapacityPolicy, ControlController},
     control_plane::ControlPlane,
     demand::{isolation_split_boundary, DemandMetrics, HotKeyObservation, HotKeyTracker},
@@ -117,7 +117,33 @@ async fn main() -> Result<()> {
         })
         .map(|(node_id, _)| StorageNodeId::try_new(format!("control-{node_id}")))
         .collect::<Result<Vec<_>, _>>()?;
-    let controller = ControlController::open_with_storage_nodes(
+    let kms_provider: Option<Arc<dyn whitewater::kms::KeyWrapProvider>> = match &config.kms {
+        Some(KmsConfig::LocalKeyringFile(path)) => Some(Arc::new(
+            whitewater::kms::LocalKeyringProvider::from_file(path)?,
+        )),
+        Some(KmsConfig::LocalKeyringInline(spec)) => Some(Arc::new(
+            whitewater::kms::LocalKeyringProvider::parse_keyring_spec(spec)?,
+        )),
+        Some(KmsConfig::Http {
+            endpoint,
+            key_id,
+            token,
+            ca_path,
+        }) => {
+            let ca_pem = match ca_path {
+                Some(path) => Some(std::fs::read(path)?),
+                None => None,
+            };
+            Some(Arc::new(whitewater::kms::HttpKmsProvider::new(
+                endpoint,
+                key_id,
+                token.clone(),
+                ca_pem.as_deref(),
+            )?))
+        }
+        None => None,
+    };
+    let mut controller = ControlController::open_with_storage_nodes(
         config.data_dir.join(catalog_file),
         store.clone(),
         eligible_storage_nodes,
@@ -126,7 +152,11 @@ async fn main() -> Result<()> {
         report_max_age_ns: (config.capacity_report_max_age > Duration::ZERO)
             .then_some(config.capacity_report_max_age.as_nanos() as i64),
         min_disk_free_bytes: config.min_disk_free_bytes,
-    });
+    })
+    .with_kms_required(config.kms_required);
+    if let Some(provider) = kms_provider {
+        controller = controller.with_kms(provider, config.kms_required);
+    }
     let control = Arc::new(
         if config.control_node_id.is_none() && !config.control_nodes.is_empty() {
             controller.into_synced_replica()
@@ -208,12 +238,28 @@ async fn main() -> Result<()> {
     // range the store opens: remote fetches dedupe and bound concurrency
     // Node-wide, and each range enforces the configured per-range cache
     // budget through coldest-first demotion.
-    let tier_source = config.object_store_dir.clone().map(|root| {
-        std::sync::Arc::new(whitewater::active_range::tier::TierSource::new(
-            root,
-            config.remote_cache_bytes,
+    let s3_object_store: Option<Arc<dyn whitewater::active_range::tier::ObjectStore>> =
+        match config.object_store_s3.clone() {
+            Some(s3_cfg) => Some(Arc::new(whitewater::active_range::s3::S3ObjectStore::new(
+                s3_cfg,
+            )?)),
+            None => None,
+        };
+    let tier_source = if let Some(s3) = &s3_object_store {
+        Some(Arc::new(
+            whitewater::active_range::tier::TierSource::with_store(
+                Arc::clone(s3),
+                config.remote_cache_bytes,
+            ),
         ))
-    });
+    } else {
+        config.object_store_dir.clone().map(|root| {
+            Arc::new(whitewater::active_range::tier::TierSource::new(
+                root,
+                config.remote_cache_bytes,
+            ))
+        })
+    };
     let replica_append = config
         .storage_node_id
         .clone()
@@ -248,6 +294,7 @@ async fn main() -> Result<()> {
     if replica_append.is_some() {
         let service = replica_append.clone().expect("checked above");
         let object_root = config.object_store_dir.clone();
+        let s3_store = s3_object_store.clone();
         let ranges_root = config.data_dir.join("active-ranges");
         let interval = config.tier_scan_interval;
         let policy_control = Arc::clone(&control);
@@ -262,20 +309,24 @@ async fn main() -> Result<()> {
                 let policies = policy_control.effective_history_policies().await;
                 let feed_keys = policy_control.feed_key_states().await;
                 let erased = policy_control.erased_feed_ids().await;
-                if let Some(object_root) = &object_root {
+                if s3_store.is_some() || object_root.is_some() {
                     let root = ranges_root.clone();
                     let objects = object_root.clone();
+                    let s3 = s3_store.clone();
                     let policies = policies.clone();
                     let feed_keys = feed_keys.clone();
-                    // The object store root opens lazily every tick: a
-                    // late-mounted or briefly unavailable backend self-heals
-                    // on the next pass instead of disabling tiering for the
-                    // process lifetime.
                     let report = tokio::task::spawn_blocking(move || {
-                        FileSystemObjectStore::open(&objects).map(|store| {
+                        let backend: Result<Arc<dyn ObjectStore>, _> = match s3 {
+                            Some(store) => Ok(store),
+                            None => FileSystemObjectStore::open(
+                                objects.as_ref().expect("checked above"),
+                            )
+                            .map(|store| Arc::new(store) as Arc<dyn ObjectStore>),
+                        };
+                        backend.map(|store| {
                             tier_scan_once(
                                 root.as_path(),
-                                &store,
+                                store.as_ref(),
                                 &|feed_id| policies.get(&feed_id).cloned(),
                                 &|feed_id| feed_keys.get(&feed_id).cloned(),
                             )
@@ -309,10 +360,12 @@ async fn main() -> Result<()> {
                 // Retention deletes sealed spans the policy expired or
                 // over-budgeted; without an object store there are simply
                 // no remote artifacts to delete alongside the local ones.
-                let objects: Option<Arc<dyn ObjectStore>> = object_root
-                    .as_ref()
-                    .and_then(|root| FileSystemObjectStore::open(root).ok())
-                    .map(|store| Arc::new(store) as Arc<dyn ObjectStore>);
+                let objects: Option<Arc<dyn ObjectStore>> = s3_store.clone().or_else(|| {
+                    object_root
+                        .as_ref()
+                        .and_then(|root| FileSystemObjectStore::open(root).ok())
+                        .map(|store| Arc::new(store) as Arc<dyn ObjectStore>)
+                });
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|elapsed| elapsed.as_nanos() as i64)
@@ -1070,10 +1123,21 @@ async fn main() -> Result<()> {
                 .and_then(|value| value.parse::<u64>().ok())
                 .unwrap_or(1_000)
                 .max(100);
-            let local = whitewater::admin::AdminClient::new(
-                format!("http://127.0.0.1:{}", config.bind_addr.port()),
-                admin_key,
-            );
+            let local = if let Some(tls) = &config.client_tls {
+                let ca_path = tls.ca_path.as_ref().unwrap_or(&tls.cert_path);
+                let url = format!("https://127.0.0.1:{}", config.bind_addr.port());
+                std::fs::read(ca_path)
+                    .ok()
+                    .and_then(|pem| {
+                        whitewater::admin::AdminClient::from_ca_pem(&url, &admin_key, &pem).ok()
+                    })
+                    .unwrap_or_else(|| whitewater::admin::AdminClient::new(url, admin_key))
+            } else {
+                whitewater::admin::AdminClient::new(
+                    format!("http://127.0.0.1:{}", config.bind_addr.port()),
+                    admin_key,
+                )
+            };
             let mut shutdown = shutdown_tx.subscribe();
             Some(tokio::spawn(async move {
                 let mut drivers: std::collections::HashMap<
@@ -1226,6 +1290,10 @@ async fn main() -> Result<()> {
             }
         });
     }
+    let client_tls = match &config.client_tls {
+        Some(tls) => Some(ClientTlsServer::from_config(tls).await?),
+        None => None,
+    };
     let app = router(app_state).layer(TraceLayer::new_for_http());
     let listener = TcpListener::bind(config.bind_addr).await?;
     let tls_task = match (subscription_tls, tls_router, &config.subscription_mtls) {
@@ -1238,12 +1306,34 @@ async fn main() -> Result<()> {
         }
         _ => None,
     };
-    info!(node_id = %config.node_id, bind = %config.bind_addr, advertise = %config.advertise_url, "Whitewater node started");
+    info!(
+        node_id = %config.node_id,
+        bind = %config.bind_addr,
+        advertise = %config.advertise_url,
+        client_tls = client_tls.is_some(),
+        "Whitewater node started"
+    );
 
-    let public =
-        axum::serve(listener, app).with_graceful_shutdown(shutdown_signal(shutdown_tx.clone()));
+    let public: std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>>>> =
+        if let Some(server) = client_tls {
+            let shutdown_rx = shutdown_tx.subscribe();
+            let signal_tx = shutdown_tx.clone();
+            Box::pin(async move {
+                let signal_task = tokio::spawn(shutdown_signal(signal_tx));
+                let result = server.serve(listener, app, shutdown_rx).await;
+                signal_task.abort();
+                result
+            })
+        } else {
+            let shutdown_tx = shutdown_tx.clone();
+            Box::pin(async move {
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(shutdown_signal(shutdown_tx))
+                    .await?;
+                Ok(())
+            })
+        };
     if let Some(mut tls_task) = tls_task {
-        let public = std::future::IntoFuture::into_future(public);
         tokio::pin!(public);
         tokio::select! {
             result = &mut public => {

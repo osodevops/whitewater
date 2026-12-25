@@ -815,6 +815,10 @@ impl FakeRiverbed {
                 ))
             }
             Command::Drop { kind, name } => self.drop_resource(kind, name),
+            Command::RotateFeedKeyEnvelopes => Ok((
+                "rotated encryption key envelopes for 0 Feeds".to_owned(),
+                json!({ "rotated": 0 }),
+            )),
             Command::EraseFeed { feed } => {
                 // Mirror the catalog fences: holds first, attachments second.
                 if self.legal_holds.contains_key(feed.as_str()) {
@@ -2224,6 +2228,7 @@ fn command_label(command: &Command) -> &'static str {
         Command::CreateSpace { .. } => "CREATE SPACE",
         Command::CreateFeed { .. } => "CREATE FEED",
         Command::EraseFeed { .. } => "ERASE FEED",
+        Command::RotateFeedKeyEnvelopes => "ROTATE ENCRYPTION KEYS",
         Command::DefineStateStore { .. } => "DEFINE STATE STORE",
         Command::DefineIndex { .. } => "DEFINE INDEX",
         Command::RebuildIndex { .. } => "REBUILD INDEX",

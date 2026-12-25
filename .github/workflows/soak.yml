@@ -1,0 +1,54 @@
+name: soak-chaos
+
+on:
+  schedule:
+    # Weekly Sunday 03:00 UTC multi-hour soak + chaos verification
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      duration_seconds:
+        description: "Soak duration in seconds (default 7200 = 2h; scheduled runs 14400 = 4h)"
+        required: false
+        default: "7200"
+      chaos_interval_seconds:
+        description: "Seconds between chaos fault injections"
+        required: false
+        default: "300"
+      writers:
+        description: "Concurrent writer threads"
+        required: false
+        default: "4"
+      batch_size:
+        description: "Records per append batch"
+        required: false
+        default: "64"
+
+jobs:
+  soak-chaos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Reclaim Docker disk space
+        run: |
+          docker system prune --all --volumes --force || true
+          docker system df
+      - name: Run gated soak & chaos harness
+        run: |
+          DURATION="${{ github.event.inputs.duration_seconds || (github.event_name == 'schedule' && '14400' || '1800') }}"
+          CHAOS="${{ github.event.inputs.chaos_interval_seconds || '300' }}"
+          WRITERS="${{ github.event.inputs.writers || '4' }}"
+          BATCH="${{ github.event.inputs.batch_size || '64' }}"
+          python3 scripts/soak-chaos-gate.py             --duration "$DURATION"             --chaos-interval "$CHAOS"             --writers "$WRITERS"             --batch-size "$BATCH"             --report-json soak-report.json             --report-md soak-report.md
+      - name: Upload soak & chaos report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: whitewater-soak-chaos-report
+          path: |
+            soak-report.json
+            soak-report.md
+          if-no-files-found: warn

@@ -173,6 +173,45 @@ impl DistributaryDriveState {
     }
 }
 
+fn build_distributary_append_batch(
+    distributary_id: Uuid,
+    writer: &str,
+    writer_epoch: u64,
+    records: &[crate::api::RecordResponse],
+) -> Result<Vec<WriterSessionAppendRequest>, String> {
+    let mut batch = Vec::with_capacity(records.len());
+    for record in records {
+        batch.push(WriterSessionAppendRequest {
+            request_id: record_request_id(distributary_id, &record.cursor),
+            writer: writer.to_owned(),
+            session_epoch: writer_epoch,
+            event_time_ns: Some(record.event_time_ns.clone()),
+            key: base64::engine::general_purpose::STANDARD
+                .decode(&record.key_base64)
+                .map_err(|error| format!("remote record has invalid key_base64: {error}"))?
+                .into(),
+            payload: base64::engine::general_purpose::STANDARD
+                .decode(&record.payload_base64)
+                .map_err(|error| format!("remote record has invalid payload_base64: {error}"))?
+                .into(),
+            metadata: record
+                .metadata_base64
+                .iter()
+                .map(|(name, value)| {
+                    base64::engine::general_purpose::STANDARD
+                        .decode(value)
+                        .map(|bytes| (name.clone(), bytes.into()))
+                        .map_err(|error| {
+                            format!("remote record has invalid metadata_base64: {error}")
+                        })
+                })
+                .collect::<Result<_, String>>()?,
+            use_compression: false,
+        });
+    }
+    Ok(batch)
+}
+
 /// One bounded drive cycle for a locally-owned Distributary: declare
 /// the remote Reader and local Writer if missing, open sessions as
 /// needed, copy up to `limit` records, then acknowledge the remote
@@ -281,63 +320,33 @@ pub async fn drive_distributary_once(
     }
     state.pending_unacked = page.records.len();
 
-    let mut appended = 0usize;
-    for record in &page.records {
-        let request = WriterSessionAppendRequest {
-            request_id: record_request_id(definition.distributary_id, &record.cursor),
-            writer: writer.clone(),
-            session_epoch: writer_epoch,
-            event_time_ns: Some(record.event_time_ns.clone()),
-            key: base64::engine::general_purpose::STANDARD
-                .decode(&record.key_base64)
-                .map_err(|error| format!("remote record has invalid key_base64: {error}"))?
-                .into(),
-            payload: base64::engine::general_purpose::STANDARD
-                .decode(&record.payload_base64)
-                .map_err(|error| format!("remote record has invalid payload_base64: {error}"))?
-                .into(),
-            metadata: record
-                .metadata_base64
-                .iter()
-                .map(|(name, value)| {
-                    base64::engine::general_purpose::STANDARD
-                        .decode(value)
-                        .map(|bytes| (name.clone(), bytes.into()))
-                        .map_err(|error| {
-                            format!("remote record has invalid metadata_base64: {error}")
-                        })
-                })
-                .collect::<Result<_, String>>()?,
-            use_compression: false,
-        };
-        match local.append_writer(&request).await {
-            Ok(_) => {
-                appended += 1;
-                state.pending_unacked = page.records.len() - appended;
-            }
-            Err(AdminClientError::Api { status, message })
-                if status.as_u16() == 409 || status.is_client_error() =>
-            {
-                // A fenced or refused append must not be retried past
-                // this cycle: surface it before acknowledging anything.
-                // The reader session also resets — the page's delivered
-                // frontier has already passed this Cursor, and only a
-                // reopen rewinds it to acknowledged progress.
-                state.writer_epoch = None;
-                state.abandon_page();
-                return Err(format!(
-                    "local append refused for remote Cursor {} ({status}): {message}",
-                    record.cursor
-                ));
-            }
-            Err(error) => {
-                state.writer_epoch = None;
-                state.abandon_page();
-                return Err(format!(
-                    "local append failed for remote Cursor {}: {error}",
-                    record.cursor
-                ));
-            }
+    let batch = build_distributary_append_batch(
+        definition.distributary_id,
+        &writer,
+        writer_epoch,
+        &page.records,
+    )?;
+    let appended = batch.len();
+    match local.append_writer_batch(batch).await {
+        Ok(_) => {
+            state.pending_unacked = 0;
+        }
+        Err(AdminClientError::Api { status, message })
+            if status.as_u16() == 409 || status.is_client_error() =>
+        {
+            // A fenced or refused append must not be retried past
+            // this cycle: surface it before acknowledging anything.
+            // The reader session also resets — the page's delivered
+            // frontier has already passed this Cursor, and only a
+            // reopen rewinds it to acknowledged progress.
+            state.writer_epoch = None;
+            state.abandon_page();
+            return Err(format!("local batch append refused ({status}): {message}"));
+        }
+        Err(error) => {
+            state.writer_epoch = None;
+            state.abandon_page();
+            return Err(format!("local batch append failed: {error}"));
         }
     }
 
@@ -814,5 +823,57 @@ mod tests {
         assert_eq!(state.reader_epoch, None);
         assert_eq!(state.writer_epoch, Some(3));
         assert!(state.declared);
+    }
+
+    #[test]
+    fn build_distributary_append_batch_preserves_order_metadata_and_dedup_ids() {
+        let id = Uuid::from_u128(0xD157_BEEF);
+        let source = crate::api::RecordSource {
+            feed_name: "orders".to_owned(),
+            full_feed_name: "src.orders".to_owned(),
+            feed_id: Uuid::from_u128(9),
+        };
+        let records = vec![
+            crate::api::RecordResponse {
+                cursor: "cur-1".to_owned(),
+                message_id: Uuid::from_u128(1),
+                producer_id: Uuid::from_u128(10),
+                sequence: 1,
+                event_time_ns: "1700000000000000001".to_owned(),
+                ingest_time_ns: "1700000000000000002".to_owned(),
+                key_base64: base64::engine::general_purpose::STANDARD.encode(b"k1"),
+                payload_base64: base64::engine::general_purpose::STANDARD.encode(b"p1"),
+                metadata_base64: std::collections::BTreeMap::from([(
+                    "origin".to_owned(),
+                    base64::engine::general_purpose::STANDARD.encode(b"src"),
+                )]),
+                source: source.clone(),
+            },
+            crate::api::RecordResponse {
+                cursor: "cur-2".to_owned(),
+                message_id: Uuid::from_u128(2),
+                producer_id: Uuid::from_u128(10),
+                sequence: 2,
+                event_time_ns: "1700000000000000003".to_owned(),
+                ingest_time_ns: "1700000000000000004".to_owned(),
+                key_base64: base64::engine::general_purpose::STANDARD.encode(b"k2"),
+                payload_base64: base64::engine::general_purpose::STANDARD.encode(b"p2"),
+                metadata_base64: std::collections::BTreeMap::new(),
+                source,
+            },
+        ];
+        let batch = build_distributary_append_batch(id, "w-dist", 4, &records).unwrap();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].request_id, record_request_id(id, "cur-1"));
+        assert_eq!(batch[1].request_id, record_request_id(id, "cur-2"));
+        assert_eq!(batch[0].writer, "w-dist");
+        assert_eq!(batch[0].session_epoch, 4);
+        assert_eq!(batch[0].key.as_ref(), b"k1");
+        assert_eq!(batch[0].payload.as_ref(), b"p1");
+        assert_eq!(batch[0].metadata["origin"].as_ref(), b"src");
+        assert_eq!(
+            batch[0].event_time_ns.as_deref(),
+            Some("1700000000000000001")
+        );
     }
 }

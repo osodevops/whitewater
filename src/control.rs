@@ -76,10 +76,15 @@ pub struct FeedDefinition {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FeedKey {
     pub feed_id: Uuid,
-    /// 32-byte DEK as lowercase hex; cleared when the key is destroyed
-    /// so no catalog copy retains recoverable material.
-    #[serde(default)]
+    /// Legacy development-only plaintext 32-byte DEK hex (empty whenever
+    /// a KMS/KEK provider envelope-wraps the DEK, and cleared on rotate/erase).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub dek_hex: String,
+    /// AEAD envelope-wrapped DEK (`kek_id` + `ciphertext_b64`) produced by
+    /// the configured `KeyWrapProvider`. Control Plane state holds only
+    /// ciphertext — never recoverable DEK bytes — when KMS is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapped_dek: Option<crate::kms::WrappedDek>,
     pub status: FeedKeyStatus,
     pub created_at_ns: i64,
     #[serde(default)]
@@ -911,6 +916,8 @@ pub struct ReaderDefinition {
     pub session_capacity: usize,
     #[serde(default)]
     pub session_active: bool,
+    #[serde(default)]
+    pub seek_generation: u64,
     pub status: ResourceStatus,
     pub created_at_ns: i64,
 }
@@ -1081,6 +1088,8 @@ pub struct ReaderFrontierTranslation {
     pub expected_delivered: BTreeMap<RangeId, String>,
     pub expected_has_frontier: bool,
     pub acknowledged: BTreeMap<RangeId, String>,
+    #[serde(default)]
+    pub translated_acknowledged_cursor: Option<String>,
 }
 
 /// A Subscription progress frontier already translated onto a cutover's
@@ -1411,6 +1420,12 @@ impl CapacityPolicy {
 /// snapshots), so tuning it takes the replicated-baseline route the
 /// `CapacityPolicy` uses, not a per-Node env.
 pub const AUDIT_EVENT_LIMIT: usize = 16_384;
+pub const DEFAULT_APPLIED_REQUESTS_CAP: usize = 2_048;
+pub const MAX_APPLIED_REQUESTS_CAP: usize = 100_000;
+
+fn default_applied_requests_cap() -> Option<usize> {
+    Some(DEFAULT_APPLIED_REQUESTS_CAP)
+}
 
 /// The authenticated identity behind an administrative mutation,
 /// recorded at propose time so every replica applies the same actor.
@@ -1580,6 +1595,10 @@ struct CatalogState {
     range_commit_proofs: BTreeMap<RangeId, RangeCommitProof>,
     #[serde(default)]
     applied_requests: BTreeMap<Uuid, ReplicatedCommandResult>,
+    #[serde(default)]
+    applied_request_order: VecDeque<Uuid>,
+    #[serde(default = "default_applied_requests_cap")]
+    applied_requests_cap: Option<usize>,
     /// Append-only administrative audit trail, newest events at the
     /// back, bounded by `AUDIT_EVENT_LIMIT`. Replicated through the
     /// same commit path as every other mutation so all replicas and
@@ -1620,7 +1639,52 @@ impl CatalogState {
         }
     }
 
+    fn record_applied_request(&mut self, request_id: Uuid, response: ReplicatedCommandResult) {
+        let inserted_new = self.applied_requests.insert(request_id, response).is_none();
+        if let Some(cap) = self.applied_requests_cap {
+            if self.applied_request_order.is_empty() && self.applied_requests.len() > 1 {
+                for existing_id in self.applied_requests.keys() {
+                    if *existing_id != request_id {
+                        self.applied_request_order.push_back(*existing_id);
+                    }
+                }
+            }
+            if inserted_new {
+                self.applied_request_order.push_back(request_id);
+            }
+            self.evict_applied_requests_to_cap(cap);
+        }
+    }
+
+    fn evict_applied_requests_to_cap(&mut self, cap: usize) {
+        if self.applied_requests.len() <= cap {
+            return;
+        }
+        if self.applied_request_order.is_empty() {
+            for existing_id in self.applied_requests.keys() {
+                self.applied_request_order.push_back(*existing_id);
+            }
+        }
+        while self.applied_requests.len() > cap {
+            let Some(oldest) = self.applied_request_order.pop_front() else {
+                break;
+            };
+            self.applied_requests.remove(&oldest);
+        }
+        while self.applied_requests.len() > cap {
+            let Some(first_key) = self.applied_requests.keys().next().copied() else {
+                break;
+            };
+            self.applied_requests.remove(&first_key);
+        }
+    }
+
     fn migrate_range_metadata(&mut self) {
+        let cap = self
+            .applied_requests_cap
+            .unwrap_or(DEFAULT_APPLIED_REQUESTS_CAP);
+        self.applied_requests_cap = Some(cap);
+        self.evict_applied_requests_to_cap(cap);
         for (feed_id, assignment) in &self.active_ranges {
             self.range_maps
                 .entry(*feed_id)
@@ -1679,6 +1743,8 @@ impl Default for CatalogState {
             completed_owner_move_plans: BTreeMap::new(),
             range_commit_proofs: BTreeMap::new(),
             applied_requests: BTreeMap::new(),
+            applied_request_order: VecDeque::new(),
+            applied_requests_cap: Some(DEFAULT_APPLIED_REQUESTS_CAP),
             audit_events: VecDeque::new(),
             audit_seq: 0,
         }
@@ -1749,6 +1815,9 @@ pub enum Command {
     EraseFeed {
         feed: String,
     },
+    /// Re-wrap every active encrypted Feed's DEK under the active KEK
+    /// (and migrate any legacy plaintext `dek_hex` rows into envelopes).
+    RotateFeedKeyEnvelopes,
     DefineStateStore {
         name: String,
         source: StateStoreSourceRequest,
@@ -2250,6 +2319,14 @@ pub enum Command {
         expected_ownership_epoch: u64,
         new_owner: StorageNodeId,
     },
+    RecoverReaderProgressOwner {
+        reader_id: Uuid,
+        expected_ownership_epoch: u64,
+        new_owner: StorageNodeId,
+    },
+    ConfigureAppliedRequestsCap {
+        max_entries: usize,
+    },
     MoveSubscriptionProgressReplica {
         subscription_id: Uuid,
         expected_ownership_epoch: u64,
@@ -2431,6 +2508,10 @@ impl Command {
                 subscription_id: index_id,
                 ..
             }
+            | Self::RecoverReaderProgressOwner {
+                reader_id: index_id,
+                ..
+            }
             | Self::MoveSubscriptionProgressReplica {
                 subscription_id: index_id,
                 ..
@@ -2496,6 +2577,7 @@ impl Command {
                 | Self::ActivateOwnerMove { .. }
                 | Self::AbortOwnerMove { .. }
                 | Self::RecoverSubscriptionProgressOwner { .. }
+                | Self::RecoverReaderProgressOwner { .. }
                 | Self::MoveSubscriptionProgressReplica { .. }
                 | Self::RecoverStateStoreOwner { .. }
         )
@@ -2534,6 +2616,8 @@ pub struct FixedPlacements {
     pub subscription_progress: Option<FixedSubscriptionProgressPlacement>,
     pub reader_progress: Option<FixedReaderProgressPlacement>,
     pub state_store: Option<FixedStateStorePlacement>,
+    pub wrapped_dek: Option<crate::kms::WrappedDek>,
+    pub rewrapped_deks: BTreeMap<Uuid, crate::kms::WrappedDek>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -2554,6 +2638,10 @@ pub struct ReplicatedCommand {
     pub fixed_reader_progress: Option<FixedReaderProgressPlacement>,
     #[serde(default)]
     pub fixed_state_store: Option<FixedStateStorePlacement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_wrapped_dek: Option<crate::kms::WrappedDek>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fixed_rewrapped_deks: BTreeMap<Uuid, crate::kms::WrappedDek>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -2644,6 +2732,8 @@ pub struct ControlController {
     /// Diagnostics: the tag of whoever currently holds `state`, with
     /// the acquisition instant — read by the lock-wait WARN.
     lock_holder: Arc<std::sync::Mutex<Option<(&'static str, std::time::Instant)>>>,
+    kms: Option<Arc<dyn crate::kms::KeyWrapProvider>>,
+    kms_required: bool,
 }
 
 impl ControlController {
@@ -2675,6 +2765,8 @@ impl ControlController {
             synced_replica: false,
             persist_queue: Arc::new(Mutex::new(None)),
             lock_holder: Arc::new(std::sync::Mutex::new(None)),
+            kms: None,
+            kms_required: false,
         })
     }
 
@@ -2683,6 +2775,21 @@ impl ControlController {
     /// so the policy must be identical cluster-wide.
     pub fn with_capacity_policy(mut self, policy: CapacityPolicy) -> Self {
         self.capacity_policy = policy;
+        self
+    }
+
+    pub fn with_kms(
+        mut self,
+        provider: Arc<dyn crate::kms::KeyWrapProvider>,
+        required: bool,
+    ) -> Self {
+        self.kms = Some(provider);
+        self.kms_required = required;
+        self
+    }
+
+    pub fn with_kms_required(mut self, required: bool) -> Self {
+        self.kms_required = required;
         self
     }
 
@@ -2760,7 +2867,77 @@ impl ControlController {
                 )
             })
             .transpose()?;
+        let active_keys_for_rewrap: Vec<(Uuid, Option<crate::kms::WrappedDek>, String)> =
+            if matches!(&command, Command::RotateFeedKeyEnvelopes) {
+                state
+                    .feed_keys
+                    .values()
+                    .filter(|key| key.status == FeedKeyStatus::Active)
+                    .map(|key| (key.feed_id, key.wrapped_dek.clone(), key.dek_hex.clone()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
         drop(state);
+        let fixed_wrapped_dek = match &command {
+            Command::CreateFeed {
+                encrypted: true, ..
+            } => match &self.kms {
+                Some(provider) => {
+                    let feed_id = derived_resource_id(request_id, "feed");
+                    let wrapped = provider
+                        .generate_and_wrap_dek(feed_id, request_id)
+                        .await
+                        .map_err(|error| {
+                            ControlError::InvalidOperation(format!(
+                                "KMS failed to wrap Feed DEK: {error}"
+                            ))
+                        })?;
+                    Some(wrapped)
+                }
+                None if self.kms_required => {
+                    return Err(ControlError::InvalidOperation(
+                        "encrypted Feeds require a configured KMS provider (WHITEWATER_KMS_*)"
+                            .to_owned(),
+                    ));
+                }
+                None => None,
+            },
+            _ => None,
+        };
+        let mut fixed_rewrapped_deks = BTreeMap::new();
+        if matches!(&command, Command::RotateFeedKeyEnvelopes) {
+            let provider = self.kms.as_ref().ok_or_else(|| {
+                ControlError::InvalidOperation(
+                    "ROTATE ENCRYPTION KEYS requires a configured KMS provider".to_owned(),
+                )
+            })?;
+            for (feed_id, wrapped, dek_hex) in active_keys_for_rewrap {
+                let dek = if let Some(existing) = wrapped {
+                    provider.unwrap_dek(feed_id, &existing).await.map_err(|e| {
+                        ControlError::InvalidOperation(format!(
+                            "failed to unwrap Feed {feed_id} DEK during rotation: {e}"
+                        ))
+                    })?
+                } else {
+                    crate::kms::decode_hex_32(&dek_hex).ok_or_else(|| {
+                        ControlError::InvalidOperation(format!(
+                            "Feed {feed_id} has invalid legacy DEK hex"
+                        ))
+                    })?
+                };
+                let rewrapped =
+                    provider
+                        .wrap_dek(feed_id, &dek, request_id)
+                        .await
+                        .map_err(|e| {
+                            ControlError::InvalidOperation(format!(
+                                "failed to wrap Feed {feed_id} DEK during rotation: {e}"
+                            ))
+                        })?;
+                fixed_rewrapped_deks.insert(feed_id, rewrapped);
+            }
+        }
         Ok(ReplicatedCommand {
             request_id,
             issued_at_ns,
@@ -2770,6 +2947,8 @@ impl ControlController {
             fixed_subscription_progress,
             fixed_reader_progress,
             fixed_state_store,
+            fixed_wrapped_dek,
+            fixed_rewrapped_deks,
         })
     }
 
@@ -2837,6 +3016,105 @@ impl ControlController {
             &self.capacity_policy,
             unix_ns(),
         )
+    }
+
+    pub async fn local_node_role_state(
+        &self,
+        node: &StorageNodeId,
+    ) -> (
+        crate::node::NodeCapabilities,
+        bool,
+        bool,
+        crate::node::NodeCapacity,
+    ) {
+        let state = self.state_lock("local_node_role_state").await;
+        let capabilities = state
+            .storage_nodes
+            .get(node)
+            .map(|record| record.capabilities)
+            .unwrap_or_else(crate::node::NodeCapabilities::all);
+        let draining = state.draining_storage_nodes.contains(node);
+        let known =
+            state.storage_nodes.contains_key(node) || self.eligible_storage_nodes.contains(node);
+        let safe_to_remove = known && storage_drain_plan(&state, self, node).ready_to_retire;
+        let capacity = state
+            .capacity_reports
+            .get(node)
+            .map(|r| r.capacity.clone())
+            .unwrap_or_default();
+        (capabilities, draining, safe_to_remove, capacity)
+    }
+
+    pub async fn live_fleet_observations(
+        &self,
+        voter_ids: &BTreeSet<u64>,
+        local_node: Option<&StorageNodeId>,
+        local_pressure: crate::autoscale::RolePressureSnapshot,
+    ) -> Vec<crate::autoscale::FleetNodeObservation> {
+        let state = self.state_lock("live_fleet_observations").await;
+        let all_nodes: BTreeSet<StorageNodeId> = self
+            .eligible_storage_nodes
+            .iter()
+            .chain(state.storage_nodes.keys())
+            .filter(|node| !state.retired_storage_nodes.contains(*node))
+            .cloned()
+            .collect();
+        all_nodes
+            .into_iter()
+            .map(|node| {
+                let record = state.storage_nodes.get(&node);
+                let capabilities = record
+                    .map(|r| r.capabilities)
+                    .unwrap_or_else(crate::node::NodeCapabilities::all);
+                let is_control_voter = node
+                    .as_str()
+                    .strip_prefix("control-")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .is_some_and(|id| voter_ids.contains(&id));
+                let draining = state.draining_storage_nodes.contains(&node);
+                let safe_to_remove = storage_drain_plan(&state, self, &node).ready_to_retire;
+                let disk_pressure = state
+                    .capacity_reports
+                    .get(&node)
+                    .map(|r| {
+                        if r.capacity.disk_total_bytes > 0 {
+                            let used = r
+                                .capacity
+                                .disk_total_bytes
+                                .saturating_sub(r.capacity.disk_free_bytes);
+                            (used as f64 / r.capacity.disk_total_bytes as f64).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    })
+                    .unwrap_or(0.0);
+                let is_local = local_node.is_some_and(|local| local == &node);
+                crate::autoscale::FleetNodeObservation {
+                    node_id: node.as_str().to_owned(),
+                    is_control_voter,
+                    storage: capabilities.storage,
+                    compute: capabilities.compute,
+                    gateway: capabilities.gateway,
+                    draining,
+                    safe_to_remove,
+                    storage_pressure: if is_local {
+                        disk_pressure.max(local_pressure.storage_pressure)
+                    } else {
+                        disk_pressure
+                    },
+                    compute_pressure: if is_local {
+                        local_pressure.compute_pressure
+                    } else {
+                        0.0
+                    },
+                    gateway_pressure: if is_local {
+                        local_pressure.gateway_pressure
+                    } else {
+                        0.0
+                    },
+                }
+            })
+            .collect()
     }
 
     pub async fn draining_storage_nodes(&self) -> BTreeSet<StorageNodeId> {
@@ -3207,6 +3485,8 @@ impl ControlController {
             fixed_subscription_progress,
             fixed_reader_progress,
             fixed_state_store,
+            fixed_wrapped_dek,
+            fixed_rewrapped_deks,
         } = request;
         let statement = command_label(&command);
         let audited = command.is_audited();
@@ -3225,6 +3505,8 @@ impl ControlController {
                     subscription_progress: fixed_subscription_progress,
                     reader_progress: fixed_reader_progress,
                     state_store: fixed_state_store,
+                    wrapped_dek: fixed_wrapped_dek,
+                    rewrapped_deks: fixed_rewrapped_deks,
                 },
             )
             .await
@@ -3272,7 +3554,7 @@ impl ControlController {
             });
         }
         if cache_response {
-            state.applied_requests.insert(request_id, response.clone());
+            state.record_applied_request(request_id, response.clone());
         }
         // The fsync chain below is synchronous and can stall seconds
         // on a slow disk — run it on a blocking thread so the whole
@@ -3661,50 +3943,65 @@ impl ControlController {
     /// Per-Feed DEK state for every declared key row, for the storage
     /// sweep's manifest-heal and seal decisions. Feeds without a row
     /// (unencrypted) do not appear.
-    pub async fn feed_key_states(&self) -> std::collections::HashMap<Uuid, FeedKeyState> {
-        let state = self.state_lock("feed_key_states").await;
-        state
-            .feed_keys
-            .values()
-            .map(|key| {
-                let state = match key.status {
-                    FeedKeyStatus::Active => {
-                        let mut dek = [0_u8; 32];
-                        let decoded = (0..32)
-                            .map(|i| {
-                                u8::from_str_radix(
-                                    key.dek_hex.get(i * 2..i * 2 + 2).unwrap_or("00"),
-                                    16,
-                                )
-                                .unwrap_or(0)
-                            })
-                            .collect::<Vec<u8>>();
-                        dek.copy_from_slice(&decoded);
-                        FeedKeyState::Active(dek)
+    async fn resolve_feed_key(&self, key: &FeedKey) -> Option<FeedKeyState> {
+        match key.status {
+            FeedKeyStatus::Destroyed => Some(FeedKeyState::Destroyed),
+            FeedKeyStatus::Active => {
+                if let Some(wrapped) = &key.wrapped_dek {
+                    let provider = self.kms.as_ref()?;
+                    match provider.unwrap_dek(key.feed_id, wrapped).await {
+                        Ok(dek) => Some(FeedKeyState::Active(dek)),
+                        Err(error) => {
+                            tracing::error!(feed_id = %key.feed_id, kek_id = %wrapped.kek_id, %error, "failed to unwrap Feed DEK");
+                            None
+                        }
                     }
-                    FeedKeyStatus::Destroyed => FeedKeyState::Destroyed,
-                };
-                (key.feed_id, state)
-            })
-            .collect()
+                } else if !key.dek_hex.is_empty() {
+                    crate::kms::decode_hex_32(&key.dek_hex).map(FeedKeyState::Active)
+                } else {
+                    None
+                }
+            }
+        }
     }
 
-    /// One Feed's key state for store-open resolution. `None` means the
-    /// Feed is unencrypted (no key row was ever minted).
-    pub async fn feed_key_state(&self, feed_id: Uuid) -> Option<FeedKeyState> {
-        let state = self.state_lock("feed_key_state").await;
-        state.feed_keys.get(&feed_id).map(|key| match key.status {
-            FeedKeyStatus::Active => {
-                let mut dek = [0_u8; 32];
-                for (i, byte) in dek.iter_mut().enumerate() {
-                    *byte =
-                        u8::from_str_radix(key.dek_hex.get(i * 2..i * 2 + 2).unwrap_or("00"), 16)
-                            .unwrap_or(0);
-                }
-                FeedKeyState::Active(dek)
+    pub async fn feed_key_states(&self) -> std::collections::HashMap<Uuid, FeedKeyState> {
+        let keys: Vec<FeedKey> = {
+            let state = self.state_lock("feed_key_states").await;
+            state.feed_keys.values().cloned().collect()
+        };
+        let mut resolved = std::collections::HashMap::with_capacity(keys.len());
+        for key in keys {
+            if let Some(state) = self.resolve_feed_key(&key).await {
+                resolved.insert(key.feed_id, state);
             }
-            FeedKeyStatus::Destroyed => FeedKeyState::Destroyed,
-        })
+        }
+        resolved
+    }
+
+    pub async fn effective_feed_schema(&self, feed_id: Uuid) -> Option<FeedSchema> {
+        let state = self.state_lock("effective_feed_schema").await;
+        let feed = state
+            .feeds
+            .get(&feed_id)
+            .filter(|f| f.status == ResourceStatus::Active)?;
+        effective_schema(&state, feed)
+    }
+
+    pub async fn effective_domain_schema(&self, space_id: Uuid) -> Option<FeedSchema> {
+        let state = self.state_lock("effective_domain_schema").await;
+        state
+            .schemas
+            .get(&space_id)
+            .map(|assignment| assignment.schema.clone())
+    }
+
+    pub async fn feed_key_state(&self, feed_id: Uuid) -> Option<FeedKeyState> {
+        let key = {
+            let state = self.state_lock("feed_key_state").await;
+            state.feed_keys.get(&feed_id).cloned()
+        }?;
+        self.resolve_feed_key(&key).await
     }
 
     pub(crate) async fn active_reader_frontier(&self, reader_id: Uuid) -> Option<ReaderFrontier> {
@@ -3714,6 +4011,18 @@ impl ControlController {
             .get(&reader_id)
             .filter(|reader| reader.status == ResourceStatus::Active)?;
         state.reader_frontiers.get(&reader_id).cloned()
+    }
+
+    pub async fn applied_requests_len(&self) -> usize {
+        let state = self.state_lock("applied_requests_len").await;
+        state.applied_requests.len()
+    }
+
+    pub async fn applied_requests_cap(&self) -> usize {
+        let state = self.state_lock("applied_requests_cap").await;
+        state
+            .applied_requests_cap
+            .unwrap_or(DEFAULT_APPLIED_REQUESTS_CAP)
     }
 
     pub(crate) async fn active_reader_cutover_snapshots(
@@ -4510,20 +4819,38 @@ impl ControlController {
                 };
                 state.feeds.insert(feed_id, definition.clone());
                 if encrypted {
-                    // The DEK derives deterministically from the request
-                    // id — every replica applying this command derives
-                    // identical key material, so segment ciphertext
-                    // (and its manifest digest) agree across RF3.
-                    let mut hasher = blake3::Hasher::new();
-                    hasher.update(b"whitewater-feed-dek-v1");
-                    hasher.update(request_id.as_bytes());
-                    hasher.update(feed_id.as_bytes());
-                    let dek: [u8; 32] = *hasher.finalize().as_bytes();
+                    let wrapped_dek = match fixed.wrapped_dek {
+                        Some(wrapped) => Some(wrapped),
+                        None => match &self.kms {
+                            Some(provider) => Some(
+                                provider.generate_and_wrap_dek(feed_id, request_id).await.map_err(|error| {
+                                    ControlError::InvalidOperation(format!("KMS failed to wrap Feed DEK: {error}"))
+                                })?,
+                            ),
+                            None if self.kms_required => {
+                                return Err(ControlError::InvalidOperation(
+                                    "encrypted Feeds require a configured KMS provider (WHITEWATER_KMS_*)".to_owned(),
+                                ));
+                            }
+                            None => None,
+                        },
+                    };
+                    let dek_hex = if wrapped_dek.is_some() {
+                        String::new()
+                    } else {
+                        let mut hasher = blake3::Hasher::new();
+                        hasher.update(b"whitewater-feed-dek-v1");
+                        hasher.update(request_id.as_bytes());
+                        hasher.update(feed_id.as_bytes());
+                        let dek: [u8; 32] = *hasher.finalize().as_bytes();
+                        dek.iter().map(|b| format!("{b:02x}")).collect()
+                    };
                     state.feed_keys.insert(
                         feed_id,
                         FeedKey {
                             feed_id,
-                            dek_hex: dek.iter().map(|b| format!("{b:02x}")).collect(),
+                            dek_hex,
+                            wrapped_dek,
                             status: FeedKeyStatus::Active,
                             created_at_ns: issued_at_ns,
                             destroyed_at_ns: None,
@@ -5256,6 +5583,7 @@ impl ControlController {
                     session_epoch: 0,
                     session_capacity: 0,
                     session_active: false,
+                    seek_generation: 0,
                     status: ResourceStatus::Active,
                     created_at_ns: issued_at_ns,
                 };
@@ -5662,6 +5990,43 @@ impl ControlController {
                     })
                     .ok_or_else(|| ControlError::NotFound(format!("legal hold on Feed {feed}")))
             }
+            Command::RotateFeedKeyEnvelopes => {
+                let mut rotated = 0_usize;
+                let mut active_kek_id = self.kms.as_ref().map(|p| p.active_kek_id().to_owned()).unwrap_or_default();
+                if !fixed.rewrapped_deks.is_empty() {
+                    for (feed_id, wrapped) in fixed.rewrapped_deks {
+                        if let Some(key) = state.feed_keys.get_mut(&feed_id).filter(|k| k.status == FeedKeyStatus::Active) {
+                            if active_kek_id.is_empty() { active_kek_id = wrapped.kek_id.clone(); }
+                            key.wrapped_dek = Some(wrapped);
+                            key.dek_hex.clear();
+                            rotated += 1;
+                        }
+                    }
+                } else if let Some(provider) = &self.kms {
+                    active_kek_id = provider.active_kek_id().to_owned();
+                    let active_ids: Vec<Uuid> = state.feed_keys.values().filter(|k| k.status == FeedKeyStatus::Active).map(|k| k.feed_id).collect();
+                    for feed_id in active_ids {
+                        let key = state.feed_keys.get(&feed_id).expect("exists").clone();
+                        let dek = if let Some(existing) = &key.wrapped_dek {
+                            provider.unwrap_dek(feed_id, existing).await.map_err(|e| ControlError::InvalidOperation(format!("failed to unwrap Feed {feed_id} DEK: {e}")))?
+                        } else {
+                            crate::kms::decode_hex_32(&key.dek_hex).ok_or_else(|| ControlError::InvalidOperation(format!("Feed {feed_id} has invalid legacy DEK hex")))?
+                        };
+                        let wrapped = provider.wrap_dek(feed_id, &dek, request_id).await.map_err(|e| ControlError::InvalidOperation(format!("failed to wrap Feed {feed_id} DEK: {e}")))?;
+                        if let Some(entry) = state.feed_keys.get_mut(&feed_id) {
+                            entry.wrapped_dek = Some(wrapped);
+                            entry.dek_hex.clear();
+                            rotated += 1;
+                        }
+                    }
+                } else {
+                    return Err(ControlError::InvalidOperation("ROTATE ENCRYPTION KEYS requires a configured KMS provider".to_owned()));
+                }
+                Ok((
+                    format!("rotated encryption key envelopes for {rotated} Feed(s) under KEK {active_kek_id}"),
+                    json!({ "rotated": rotated, "active_kek_id": active_kek_id }),
+                ))
+            }
             Command::EraseFeed { feed } => {
                 let resolved = active_feed(state, &feed)?;
                 let feed_id = resolved.feed_id;
@@ -5710,7 +6075,11 @@ impl ControlController {
                 let key_destroyed = if let Some(key) = state.feed_keys.get_mut(&feed_id) {
                     key.status = FeedKeyStatus::Destroyed;
                     key.dek_hex.clear();
+                    key.wrapped_dek = None;
                     key.destroyed_at_ns = Some(issued_at_ns);
+                    if let Some(provider) = &self.kms {
+                        provider.evict_cached(feed_id);
+                    }
                     true
                 } else {
                     false
@@ -5973,6 +6342,7 @@ impl ControlController {
                 };
                 definition.start = start;
                 definition.delivered_cursor = definition.acknowledged_cursor.clone();
+                definition.seek_generation = definition.seek_generation.saturating_add(1);
                 let updated = definition.clone();
                 state.reader_frontiers.remove(&updated.reader_id);
                 Ok((format!("moved Reader {reader} position"), json!(updated)))
@@ -6139,6 +6509,65 @@ impl ControlController {
                         "recovered Subscription progress ownership for {subscription_id} at epoch {next_epoch}"
                     ),
                     json!(next),
+                ))
+            }
+            Command::RecoverReaderProgressOwner {
+                reader_id,
+                expected_ownership_epoch,
+                new_owner,
+            } => {
+                let current = state
+                    .reader_progress_assignments
+                    .get(&reader_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        ControlError::NotFound(format!("Reader progress placement for {reader_id}"))
+                    })?;
+                if current.ownership_epoch != expected_ownership_epoch {
+                    return Err(ControlError::InvalidOperation(
+                        "Reader progress ownership changed while recovery was being planned".to_owned(),
+                    ));
+                }
+                if !current.replicas.contains(&new_owner) {
+                    return Err(ControlError::InvalidOperation(format!(
+                        "replacement owner {new_owner} is not a member of the Reader progress replica set"
+                    )));
+                }
+                if !self.storage_eligible(state, &new_owner, issued_at_ns) {
+                    return Err(ControlError::InvalidOperation(format!(
+                        "replacement owner {new_owner} is not eligible for storage"
+                    )));
+                }
+                let next_epoch = expected_ownership_epoch.checked_add(1).ok_or_else(|| {
+                    ControlError::InvalidOperation("Reader progress ownership epoch overflowed".to_owned())
+                })?;
+                let next = crate::reader_progress::ReaderProgressAssignment::try_new(
+                    reader_id,
+                    new_owner,
+                    current.replicas.clone(),
+                    next_epoch,
+                )
+                .map_err(|error| ControlError::InvalidOperation(error.to_string()))?;
+                state.reader_progress_assignments.insert(reader_id, next.clone());
+                Ok((
+                    format!("recovered Reader progress ownership for {reader_id} at epoch {next_epoch}"),
+                    json!(next),
+                ))
+            }
+            Command::ConfigureAppliedRequestsCap { max_entries } => {
+                if max_entries == 0 || max_entries > MAX_APPLIED_REQUESTS_CAP {
+                    return Err(ControlError::InvalidOperation(format!(
+                        "applied_requests cap must be between 1 and {MAX_APPLIED_REQUESTS_CAP}"
+                    )));
+                }
+                state.applied_requests_cap = Some(max_entries);
+                state.evict_applied_requests_to_cap(max_entries);
+                Ok((
+                    format!("configured applied_requests cap to {max_entries}"),
+                    json!({
+                        "applied_requests_cap": max_entries,
+                        "applied_requests_len": state.applied_requests.len(),
+                    }),
                 ))
             }
             Command::MoveSubscriptionProgressReplica {
@@ -9036,6 +9465,11 @@ fn parse_statement(statement: &str) -> Result<Command, ControlError> {
                 feed: token(&tokens, 2)?.to_owned(),
             })
         }
+        Some("ROTATE") => {
+            expect_keyword(&tokens, 1, "ENCRYPTION")?;
+            expect_keyword(&tokens, 2, "KEYS")?;
+            Ok(Command::RotateFeedKeyEnvelopes)
+        }
         Some("SHOW") => {
             let (kind, limit) = if token(&tokens, 1)?.eq_ignore_ascii_case("HISTORY") {
                 expect_keyword(&tokens, 2, "POLICIES")?;
@@ -10312,6 +10746,10 @@ fn validate_reader_translations(
                     .expected_delivered_cursor
                     .as_ref()
                     .is_some_and(|cursor| cursor.len() > 256)
+                || item
+                    .translated_acknowledged_cursor
+                    .as_ref()
+                    .is_some_and(|cursor| cursor.len() > 256)
         })
         || serde_json::to_vec(translations)?.len() > 512 * 1024
     {
@@ -10360,11 +10798,19 @@ fn install_reader_translations(
 ) {
     for translation in translations {
         if let Some(reader) = state.readers.get_mut(&translation.reader_id) {
+            if let Some(cursor) = translation.translated_acknowledged_cursor {
+                reader.acknowledged_cursor = Some(cursor);
+            }
             let preserve_unstarted = !translation.expected_has_frontier
                 && reader.acknowledged_cursor.is_none()
                 && reader.delivered_cursor.is_none()
-                && !matches!(reader.start, ReaderStart::Beginning);
+                && !matches!(reader.start, ReaderStart::Beginning)
+                && translation
+                    .acknowledged
+                    .values()
+                    .all(|cursor| cursor.is_empty());
             reader.session_epoch = reader.session_epoch.saturating_add(1);
+            reader.seek_generation = reader.seek_generation.saturating_add(1);
             reader.session_active = false;
             reader.session_capacity = 0;
             reader.delivered_cursor = reader.acknowledged_cursor.clone();
@@ -11638,6 +12084,7 @@ fn command_label(command: &Command) -> String {
         Command::CreateSpace { .. } => "CREATE SPACE",
         Command::CreateFeed { .. } => "CREATE FEED",
         Command::EraseFeed { .. } => "ERASE FEED",
+        Command::RotateFeedKeyEnvelopes => "ROTATE ENCRYPTION KEYS",
         Command::DefineStateStore { .. } => "DEFINE STATE STORE",
         Command::DefineIndex { .. } => "DEFINE INDEX",
         Command::RebuildIndex { .. } => "REBUILD INDEX",
@@ -11702,6 +12149,8 @@ fn command_label(command: &Command) -> String {
         Command::ActivateOwnerMove { .. } => "ACTIVATE OWNER MOVE",
         Command::AbortOwnerMove { .. } => "ABORT OWNER MOVE",
         Command::RecoverSubscriptionProgressOwner { .. } => "RECOVER SUBSCRIPTION PROGRESS OWNER",
+        Command::RecoverReaderProgressOwner { .. } => "RECOVER READER PROGRESS OWNER",
+        Command::ConfigureAppliedRequestsCap { .. } => "CONFIGURE APPLIED REQUESTS CAP",
         Command::MoveSubscriptionProgressReplica { .. } => "MOVE SUBSCRIPTION PROGRESS REPLICA",
         Command::RecoverStateStoreOwner { .. } => "RECOVER STATE STORE OWNER",
         Command::MovePipeComputeLease { .. } => "MOVE PIPE COMPUTE LEASE",
@@ -12636,6 +13085,8 @@ mod tests {
             fixed_subscription_progress: None,
             fixed_reader_progress: None,
             fixed_state_store: None,
+            fixed_wrapped_dek: None,
+            fixed_rewrapped_deks: BTreeMap::new(),
         };
         let left_result = left.apply_replicated(request.clone()).await;
         let right_result = right.apply_replicated(request.clone()).await;
@@ -12668,6 +13119,8 @@ mod tests {
             fixed_subscription_progress: None,
             fixed_reader_progress: None,
             fixed_state_store: None,
+            fixed_wrapped_dek: None,
+            fixed_rewrapped_deks: BTreeMap::new(),
         };
         left.apply_replicated(space.clone()).await;
         right.apply_replicated(space).await;
@@ -12690,6 +13143,8 @@ mod tests {
             fixed_subscription_progress: None,
             fixed_reader_progress: None,
             fixed_state_store: None,
+            fixed_wrapped_dek: None,
+            fixed_rewrapped_deks: BTreeMap::new(),
         };
         let left_result = left.apply_replicated(create.clone()).await;
         let right_result = right.apply_replicated(create).await;
@@ -18096,5 +18551,202 @@ mod tests {
         assert_eq!(exec.results[3].data["session_capacity"], 32);
         assert_eq!(exec.results[3].data["session_active"], true);
         assert_eq!(exec.results[4].data["session_active"], false);
+    }
+
+    #[tokio::test]
+    async fn applied_requests_is_bounded_and_configurable() {
+        let directory = TempDir::new().unwrap();
+        let control = new_controller(&directory);
+        control
+            .execute_commands(vec![Command::ConfigureAppliedRequestsCap {
+                max_entries: 8,
+            }])
+            .await
+            .expect("configure cap");
+        assert_eq!(control.applied_requests_cap().await, 8);
+        let mut last_id = Uuid::nil();
+        for i in 0..20 {
+            let req_id = Uuid::new_v4();
+            last_id = req_id;
+            control
+                .execute_commands_with_request_id(
+                    vec![Command::CreateSpace {
+                        name: format!("dom{i}"),
+                    }],
+                    req_id,
+                )
+                .await
+                .expect("create domain");
+        }
+        assert!(control.applied_requests_len().await <= 8);
+        let replay = control
+            .execute_commands_with_request_id(
+                vec![Command::CreateSpace {
+                    name: "dom19".to_owned(),
+                }],
+                last_id,
+            )
+            .await
+            .expect("recent request still deduplicates");
+        assert_eq!(replay.results.len(), 1);
+        control
+            .execute_commands(vec![Command::ConfigureAppliedRequestsCap {
+                max_entries: 3,
+            }])
+            .await
+            .expect("shrink cap");
+        assert_eq!(control.applied_requests_len().await, 3);
+    }
+
+    #[tokio::test]
+    async fn recover_reader_progress_owner_ratchets_epoch_and_fences_stale() {
+        let directory = TempDir::new().unwrap();
+        let control = new_controller(&directory);
+        control
+            .execute("CREATE DOMAIN orders; CREATE FEED orders.events; CREATE READER orders.audit FROM orders.events;")
+            .await
+            .expect("setup reader");
+        let reader = control.active_reader_by_name("orders.audit").await.unwrap();
+        let before = control
+            .active_reader_progress_assignment_by_id(reader.reader_id)
+            .await
+            .unwrap();
+        let replacement = before
+            .replicas
+            .iter()
+            .find(|node| **node != before.owner)
+            .cloned()
+            .unwrap();
+        control
+            .execute_commands(vec![Command::RecoverReaderProgressOwner {
+                reader_id: reader.reader_id,
+                expected_ownership_epoch: before.ownership_epoch,
+                new_owner: replacement.clone(),
+            }])
+            .await
+            .expect("recover reader progress owner");
+        let after = control
+            .active_reader_progress_assignment_by_id(reader.reader_id)
+            .await
+            .unwrap();
+        assert_eq!(after.owner, replacement);
+        assert_eq!(after.ownership_epoch, before.ownership_epoch + 1);
+        assert!(control
+            .execute_commands(vec![Command::RecoverReaderProgressOwner {
+                reader_id: reader.reader_id,
+                expected_ownership_epoch: before.ownership_epoch,
+                new_owner: before.owner,
+            }])
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn encrypted_feed_envelope_wraps_dek_rotates_kek_and_keeps_catalog_free_of_plaintext() {
+        let dir = TempDir::new().unwrap();
+        let catalog_path = dir.path().join("control.json");
+        let store: Arc<dyn LogStore> =
+            Arc::new(FileLogStore::open(dir.path().join("log")).unwrap());
+        let nodes = vec![
+            StorageNodeId::try_new("control-1").unwrap(),
+            StorageNodeId::try_new("control-2").unwrap(),
+            StorageNodeId::try_new("control-3").unwrap(),
+        ];
+
+        // Fail-closed when kms_required=true without a KMS provider.
+        let strict_no_kms = ControlController::open_with_storage_nodes(
+            catalog_path.clone(),
+            store.clone(),
+            nodes.clone(),
+        )
+        .unwrap()
+        .with_kms_required(true);
+        strict_no_kms.execute("CREATE DOMAIN vault;").await.unwrap();
+        assert!(strict_no_kms
+            .execute("CREATE FEED vault.secrets ENCRYPTED;")
+            .await
+            .is_err());
+
+        // With KMS keyring v1 configured, encrypted Feed stores ONLY WrappedDek (no plaintext dek_hex).
+        let kek1 = "aa".repeat(32);
+        let kek2 = "bb".repeat(32);
+        let provider_v1: Arc<dyn crate::kms::KeyWrapProvider> = Arc::new(
+            crate::kms::LocalKeyringProvider::parse_keyring_spec(&format!("kek-v1:{kek1}"))
+                .unwrap(),
+        );
+        let c1 = ControlController::open_with_storage_nodes(
+            catalog_path.clone(),
+            store.clone(),
+            nodes.clone(),
+        )
+        .unwrap()
+        .with_kms(provider_v1, true);
+        c1.execute("CREATE FEED vault.secrets ENCRYPTED;")
+            .await
+            .unwrap();
+        let feed_id = c1
+            .active_feed_by_name("vault.secrets")
+            .await
+            .unwrap()
+            .feed_id;
+        let dek = match c1.feed_key_state(feed_id).await {
+            Some(FeedKeyState::Active(bytes)) => bytes,
+            other => panic!("expected Active DEK, got {other:?}"),
+        };
+        let dek_hex: String = dek.iter().map(|b| format!("{b:02x}")).collect();
+        let raw_catalog = std::fs::read_to_string(&catalog_path).unwrap();
+        assert!(
+            !raw_catalog.contains("dek_hex"),
+            "catalog JSON must not contain dek_hex when KMS is active"
+        );
+        assert!(
+            !raw_catalog.contains(&dek_hex),
+            "catalog JSON must never contain plaintext DEK hex"
+        );
+        assert!(raw_catalog.contains("kek-v1"));
+
+        // Rotate KEK: load keyring [kek-v2, kek-v1], run WCL `ROTATE ENCRYPTION KEYS`.
+        let provider_v2_both: Arc<dyn crate::kms::KeyWrapProvider> = Arc::new(
+            crate::kms::LocalKeyringProvider::parse_keyring_spec(&format!(
+                "kek-v2:{kek2},kek-v1:{kek1}"
+            ))
+            .unwrap(),
+        );
+        let c2 = ControlController::open_with_storage_nodes(
+            catalog_path.clone(),
+            store.clone(),
+            nodes.clone(),
+        )
+        .unwrap()
+        .with_kms(provider_v2_both, true);
+        let rotated = c2.execute("ROTATE ENCRYPTION KEYS;").await.unwrap();
+        assert_eq!(rotated.results[0].data["rotated"], 1);
+        assert_eq!(rotated.results[0].data["active_kek_id"], "kek-v2");
+
+        // Retire kek-v1 completely: reopening with ONLY kek-v2 still unwraps the exact same DEK!
+        let provider_v2_only: Arc<dyn crate::kms::KeyWrapProvider> = Arc::new(
+            crate::kms::LocalKeyringProvider::parse_keyring_spec(&format!("kek-v2:{kek2}"))
+                .unwrap(),
+        );
+        let c3 = ControlController::open_with_storage_nodes(
+            catalog_path.clone(),
+            store.clone(),
+            nodes.clone(),
+        )
+        .unwrap()
+        .with_kms(provider_v2_only, true);
+        assert_eq!(
+            c3.feed_key_state(feed_id).await,
+            Some(FeedKeyState::Active(dek))
+        );
+
+        // Cryptographic erasure clears wrapped_dek and marks Destroyed.
+        c3.execute("ERASE FEED vault.secrets;").await.unwrap();
+        assert_eq!(
+            c3.feed_key_state(feed_id).await,
+            Some(FeedKeyState::Destroyed)
+        );
+        let erased_catalog = std::fs::read_to_string(&catalog_path).unwrap();
+        assert!(!erased_catalog.contains("wrapped_dek"));
     }
 }

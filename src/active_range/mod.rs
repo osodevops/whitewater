@@ -7,6 +7,7 @@ pub mod recovery;
 pub mod repair;
 pub mod replication;
 pub mod routing;
+pub mod s3;
 pub mod split;
 pub mod store;
 pub mod tier;

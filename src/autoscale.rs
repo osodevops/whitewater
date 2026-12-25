@@ -66,15 +66,41 @@ pub enum ScaleDecision {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct RolePressureSnapshot {
+    pub storage_pressure: f64,
+    pub compute_pressure: f64,
+    pub gateway_pressure: f64,
+}
+
 #[derive(Clone, Debug, Default)]
-pub struct AutoscaleController {
+struct HysteresisWindow {
     high_samples: u32,
     low_samples: u32,
     cooldown_remaining: u32,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct AutoscaleController {
+    window: HysteresisWindow,
+    pub role_aware: RoleAwareAutoscaler,
+}
+
 impl AutoscaleController {
     pub fn evaluate(
+        &mut self,
+        policy: &AutoscalePolicy,
+        pressure: f64,
+        current_nodes: usize,
+        removable_nodes: usize,
+    ) -> ScaleDecision {
+        self.window
+            .evaluate(policy, pressure, current_nodes, removable_nodes)
+    }
+}
+
+impl HysteresisWindow {
+    fn evaluate(
         &mut self,
         policy: &AutoscalePolicy,
         pressure: f64,
@@ -272,12 +298,18 @@ pub enum RoleScaleDecision {
 
 #[derive(Clone, Debug, Default)]
 pub struct RoleAwareAutoscaler {
-    storage: AutoscaleController,
-    compute: AutoscaleController,
-    gateway: AutoscaleController,
+    storage: HysteresisWindow,
+    compute: HysteresisWindow,
+    gateway: HysteresisWindow,
 }
 
 impl RoleAwareAutoscaler {
+    pub fn reset(&mut self) {
+        self.storage = HysteresisWindow::default();
+        self.compute = HysteresisWindow::default();
+        self.gateway = HysteresisWindow::default();
+    }
+
     pub fn evaluate_fleet(
         &mut self,
         policy: &RoleBaselinePolicy,
@@ -306,7 +338,7 @@ impl RoleAwareAutoscaler {
     }
 
     fn eval_role(
-        ctrl: &mut AutoscaleController,
+        ctrl: &mut HysteresisWindow,
         role: ScaleRole,
         policy: &AutoscalePolicy,
         nodes: &[FleetNodeObservation],

@@ -778,6 +778,7 @@ fn summarize_command(command: &Command) -> String {
             format!("SET LEGAL HOLD ON FEED {feed} (reason={reason:?})")
         }
         Command::EraseFeed { feed } => format!("ERASE FEED {feed}"),
+        Command::RotateFeedKeyEnvelopes => "ROTATE ENCRYPTION KEYS".to_owned(),
         Command::CreateSubscription { name, .. } => format!("CREATE SUBSCRIPTION {name}"),
         Command::DefinePipe { name, .. } => format!("CREATE PIPE {name}"),
         Command::DefineIndex { name, feed, .. } => format!("CREATE INDEX {name} ON {feed}"),

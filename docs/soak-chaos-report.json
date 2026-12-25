@@ -1,0 +1,42 @@
+{
+  "timestamp_utc": "2026-12-25T11:13:42.592893+00:00",
+  "git_sha": "835f88a",
+  "project": "whitewater-soak",
+  "target_duration_s": 120.0,
+  "duration_s": 122.33,
+  "writers": 4,
+  "batch_size": 64,
+  "chaos_interval_s": 35.0,
+  "acked_writes": 216768,
+  "avg_write_rps": 1772.01,
+  "write_p50_ms": 137.9,
+  "write_p95_ms": 176.46,
+  "verified_keys": 216768,
+  "missing_keys": 0,
+  "reader_verified_keys": 216768,
+  "reader_missing_keys": 0,
+  "chaos_injected": 2,
+  "chaos_recovered": 2,
+  "chaos_failures": 0,
+  "chaos_events": [
+    {
+      "elapsed_s": 42.02,
+      "action": "restart_follower",
+      "target": "node2",
+      "recovery_s": 2.01,
+      "status": "recovered"
+    },
+    {
+      "elapsed_s": 79.33,
+      "action": "restart_owner",
+      "target": "node1",
+      "recovery_s": 2.03,
+      "status": "recovered"
+    }
+  ],
+  "tail_throughput_ratio": 0.956,
+  "peak_rss_mb": 105.6,
+  "max_rss_growth_mb": 98.03,
+  "passed": true,
+  "failures": []
+}

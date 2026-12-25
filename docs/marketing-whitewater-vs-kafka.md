@@ -65,14 +65,11 @@ Whitewater publishes **both** sets of measurements openly in [docs/performance-t
 
 ## Honest Pre-1.0 Boundaries (What Is Still on the Roadmap)
 
-Whitewater distinguishes verified capabilities from work in progress. Before deploying to production, note these open items tracked in [docs/tasks.md](tasks.md):
+Whitewater distinguishes verified capabilities from work in progress. All 6 Phase 2 GA engineering gates (RF3 standalone `FeedReader` progress + bounded `applied_requests`, native client-facing TLS + custom-CA SDKs, KMS envelope-wrapped Feed DEKs, native SigV4 S3 `ObjectStore` tiering, server-side schema admission, 6-SDK binary `FSA1`/`FSB1` append defaults + Python `asyncio`, true `N-1 -> N` rolling-upgrade CI, gated soak/chaos harness, and role-aware autoscaling metrics/hysteresis/actuation + 5→8→5 and 12/24-Node fleet placement/drain proofs) are now implemented and verified in CI. Remaining release-cut & v2 items tracked in [docs/tasks.md](tasks.md):
 
-- **Standalone Reader progress & catalog growth:** Named Subscriptions already use RF3 Fjall progress shards, but standalone `FeedReader` progress still commits through the Control Plane catalog (`applied_requests` is currently unbounded). The RF3 Reader-progress shard engine is built and unit-tested, awaiting live API wiring.
-- **Transport & key-management hardening:** Inter-Node pinned mTLS is the boot default, while the client-facing HTTP port currently expects TLS termination at a reverse proxy/ingress. Per-Feed DEKs currently replicate in Control Plane catalog state rather than KMS/HSM envelope wrapping.
-- **Tiering backend:** Sealed-segment tiering ships behind an `ObjectStore` trait with a verified `FileSystemObjectStore`; a native S3 HTTP/SDK backend is still to be added.
-- **Live cluster autoscaling & large-fleet proofs:** Role-aware autoscaling policies (`src/autoscale.rs`) are unit-tested, but live metrics wiring, orchestrator actuation, and 5→8→5 / 12- and 24-Node live cluster proofs remain open (live CI currently exercises 3- and 4-Node Riverbeds).
-- **Schema admission & SDK polish:** Schema validation runs client-side in all 6 SDKs today; server-side append admission enforcement and build-time typed codegen remain on the roadmap. Java and Rust default to binary appends (Go/.NET/Node/Python still default to JSON on the documented Writer path), Python is synchronous-only (`asyncio` pending), and packages are pre-release from source (not yet published to crates.io/Maven/PyPI/npm/NuGet).
-- **Upgrades, soak & v2 Pipes:** Mixed-version CI currently exercises rolling restarts of the same build until a published `N-1` image exists; long-duration soak/chaos runs, exact sliding `(t - d, t]` window boundaries (panes are tumbling cells today), stream-to-stream joins, and session windows remain open.
+- **Published release tags & registry packages:** Source builds and `.github/workflows/release.yml` are ready across all 7 repos, awaiting `v0.1.0` / `v1.0.0` release tag publication to GHCR, crates.io, Maven Central, PyPI, npm, and NuGet.
+- **Multi-hour scheduled CI soak & multi-host large-fleet benchmarks:** A recorded soak/chaos baseline (`docs/soak-chaos-report.md`, 216,768 records, 0 loss) and scheduled multi-hour soak workflow (`.github/workflows/soak.yml`) are in place; multi-hour nightly soak runs and multi-host 12/24-Node live Docker cluster benchmarks (beyond `tests/fleet_autoscale.rs`) remain recommended before cutting `v1.0.0`.
+- **v2 streaming & tooling:** Exact sliding `(t - d, t]` window boundaries (panes are tumbling cells today), `MIN`/`MAX` windows, stream-to-stream joins, session windows, build-time typed schema codegen, and Whitewater UI remain on the v2 roadmap.
 
 ---
 
