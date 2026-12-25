@@ -3,7 +3,7 @@ name = "whitewater"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.90"
-description = "Partitionless distributed event streaming prototype"
+description = "Partition-free distributed event streaming platform and database in Rust"
 license = "Apache-2.0"
 
 [dependencies]

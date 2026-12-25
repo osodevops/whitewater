@@ -16,3 +16,7 @@ Thumbs.db
 __pycache__/
 /acceptance-logs/
 /target-linux
+/.staging-certs/
+/.staging-certs-test/
+.env.staging
+.env.staging.test

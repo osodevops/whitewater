@@ -16,8 +16,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 whitewater \
     && useradd --system --uid 10001 --gid whitewater --home-dir /var/lib/whitewater whitewater \
-    && mkdir -p /var/lib/whitewater \
-    && chown whitewater:whitewater /var/lib/whitewater
+    && mkdir -p /var/lib/whitewater /var/lib/whitewater-backups \
+    && chown whitewater:whitewater /var/lib/whitewater /var/lib/whitewater-backups
 COPY --from=builder /workspace/target/release/whitewater /usr/local/bin/whitewater
 COPY --from=builder /workspace/target/release/wwctl /usr/local/bin/wwctl
 USER whitewater

@@ -1,3 +1,8 @@
+# Gossip-discovery membership scaling experiment (local_prototype mode).
+# Note: this file does NOT configure an OpenRaft Control Plane quorum.
+# Use compose.yml for local three-Node Control Plane development, or
+# compose.staging.yml for a hardened mTLS staging Riverbed.
+
 name: whitewater-cluster
 
 services:

@@ -4,7 +4,9 @@ Whitewater is a clean-sheet distributed database and partitionless streaming pla
 
 Design documents:
 
+- [Staging deployment guide (`compose.staging.yml`)](docs/staging-deployment.md)
 - [Production readiness review & launch assessment](docs/production-readiness-review.md)
+- [Security policy](SECURITY.md) & [Changelog](CHANGELOG.md)
 - [Marketing overview & Kafka comparison](docs/marketing-whitewater-vs-kafka.md)
 - [Performance benchmarks vs. Apache Kafka](docs/performance-testing.md)
 - [Six-language SDK support matrix](docs/sdk-support-matrix.md)

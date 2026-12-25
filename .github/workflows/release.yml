@@ -6,11 +6,12 @@ on:
 
 permissions:
   contents: write
+  packages: write
 
 jobs:
   release:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       # Same pin as verify.yml and rust-toolchain.toml (channel 1.90.0,
@@ -27,20 +28,51 @@ jobs:
           # are untouched.
           sed -i "/^\[package\]/,/^\[/ s/^version = .*/version = \"${VERSION}\"/" Cargo.toml
           git diff -- Cargo.toml
-          # Fail closed if the sed touched anything besides the one
-          # [package] version line (1 added + 1 deleted = 2).
+          # Verify [package] version matches tag and at most that single line
+          # changed (0 when Cargo.toml already matches the tag, e.g. v0.1.0;
+          # 2 when bumping from an earlier version).
+          pkg_ver="$(awk '/^\[package\]/{in_pkg=1;next} /^\[/{in_pkg=0} in_pkg && /^version = /{gsub(/"/,"",$3); print $3; exit}' Cargo.toml)"
+          test "${pkg_ver}" = "${VERSION}"
           diff_lines="$(git diff --numstat -- Cargo.toml | awk '{print $1 + $2}')"
+          diff_lines="${diff_lines:-0}"
           echo "changed lines in Cargo.toml: ${diff_lines}"
-          test "${diff_lines}" = "2"
-      - name: Build and verify crate package
-        run: cargo package --allow-dirty
+          test "${diff_lines}" = "0" -o "${diff_lines}" = "2"
+          if [ "${diff_lines}" = "2" ]; then
+            cargo metadata --format-version 1 >/dev/null
+          fi
+      - name: Build release binaries and verify crate package
+        run: |
+          cargo build --locked --release --bins
+          cargo package --allow-dirty
       - name: Collect release artifacts
         run: |
           mkdir -p dist
           cp target/package/whitewater-*.crate dist/
+          tar -C target/release -czf "dist/whitewater-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" whitewater wwctl
           cd dist
-          sha256sum whitewater-*.crate > checksums.txt
+          sha256sum whitewater-*.crate "whitewater-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" > checksums.txt
           ls -l
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push container image to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ghcr.io/osodevops/whitewater:${{ github.ref_name }}
+            ghcr.io/osodevops/whitewater:${{ env.VERSION }}
+            ghcr.io/osodevops/whitewater:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/osodevops/whitewater
+            org.opencontainers.image.version=${{ env.VERSION }}
+            org.opencontainers.image.licenses=Apache-2.0
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

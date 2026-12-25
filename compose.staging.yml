@@ -1,0 +1,129 @@
+name: whitewater-staging
+
+# Formalized three-Node RF3 staging Riverbed.
+#
+# Quickstart:
+#   1. python scripts/init-staging.py
+#   2. docker compose -f compose.staging.yml --env-file .env.staging up -d --build
+#   3. Optional HTTPS front-door (Caddy TLS proxy on port 8443):
+#      docker compose -f compose.staging.yml --env-file .env.staging --profile tls-proxy up -d --build
+#
+# Security defaults:
+#   * Fails closed unless WHITEWATER_ADMIN_API_KEY and WHITEWATER_CONTROL_PLANE_KEY
+#     are explicitly provided (no hardcoded dev defaults).
+#   * Pinned inter-Node mTLS is enforced (WHITEWATER_INTERNAL_TRANSPORT=mtls).
+#   * Raw HTTP Node ports bind to 127.0.0.1 by default; expose traffic through
+#     the built-in `--profile tls-proxy` Caddy service or your own TLS ingress.
+
+x-node: &node
+  image: ${WHITEWATER_IMAGE:-ghcr.io/osodevops/whitewater:latest}
+  build:
+    context: .
+  restart: unless-stopped
+  ulimits:
+    nofile:
+      soft: 65536
+      hard: 65536
+  logging:
+    driver: json-file
+    options:
+      max-size: "50m"
+      max-file: "5"
+  environment: &node-environment
+    WHITEWATER_SEEDS: control-1:7070,control-2:7070,control-3:7070
+    WHITEWATER_NODE_CAPACITY: ${WHITEWATER_NODE_CAPACITY:-100}
+    WHITEWATER_ADMIN_API_KEY: ${WHITEWATER_ADMIN_API_KEY:?WHITEWATER_ADMIN_API_KEY must be set in .env.staging}
+    WHITEWATER_CONTROL_NODES: 1@control-1:7070,2@control-2:7070,3@control-3:7070
+    WHITEWATER_CONTROL_PLANE_KEY: ${WHITEWATER_CONTROL_PLANE_KEY:?WHITEWATER_CONTROL_PLANE_KEY must be set in .env.staging}
+    WHITEWATER_INTERNAL_TRANSPORT: mtls
+    WHITEWATER_RANGE_SYNC_INTERVAL_MS: ${WHITEWATER_RANGE_SYNC_INTERVAL_MS:-0}
+    WHITEWATER_MIN_DISK_FREE_BYTES: ${WHITEWATER_MIN_DISK_FREE_BYTES:-1073741824}
+    WHITEWATER_AUTO_SPLIT_INTERVAL_MS: ${WHITEWATER_AUTO_SPLIT_INTERVAL_MS:-2000}
+    WHITEWATER_AUTO_SPLIT_APPEND_RATE: ${WHITEWATER_AUTO_SPLIT_APPEND_RATE:-10000}
+    WHITEWATER_AUTO_SPLIT_SUSTAINED_SAMPLES: ${WHITEWATER_AUTO_SPLIT_SUSTAINED_SAMPLES:-3}
+    WHITEWATER_AUTO_SPLIT_COOLDOWN_SAMPLES: ${WHITEWATER_AUTO_SPLIT_COOLDOWN_SAMPLES:-30}
+    WHITEWATER_AUTO_MERGE_APPEND_RATE: ${WHITEWATER_AUTO_MERGE_APPEND_RATE:-10}
+    WHITEWATER_AUTO_MERGE_SUSTAINED_SAMPLES: ${WHITEWATER_AUTO_MERGE_SUSTAINED_SAMPLES:-30}
+    WHITEWATER_AUTO_MERGE_COOLDOWN_SAMPLES: ${WHITEWATER_AUTO_MERGE_COOLDOWN_SAMPLES:-60}
+    RUST_LOG: ${RUST_LOG:-whitewater=info,tower_http=info}
+
+services:
+  control-1:
+    <<: *node
+    hostname: control-1
+    env_file:
+      - ./${WHITEWATER_STAGING_CERTS_DIR:-.staging-certs}/control-1.env
+    ports:
+      - "${WHITEWATER_STAGING_BIND_HOST:-127.0.0.1}:${WHITEWATER_STAGING_PORT_1:-7471}:7070"
+      - "${WHITEWATER_STAGING_MTLS_BIND_HOST:-127.0.0.1}:${WHITEWATER_STAGING_MTLS_PORT_1:-7571}:7271"
+    environment:
+      <<: *node-environment
+      WHITEWATER_NODE_ID: whitewater-staging-1
+      WHITEWATER_CONTROL_NODE_ID: 1
+      WHITEWATER_ADVERTISE_URL: http://control-1:7070
+      WHITEWATER_FAILURE_DOMAIN: ${WHITEWATER_FD_1:-zone-a}
+    volumes:
+      - ./${WHITEWATER_STAGING_CERTS_DIR:-.staging-certs}:/certs:ro
+      - staging-control-1-data:/var/lib/whitewater
+      - staging-backups:/var/lib/whitewater-backups
+
+  control-2:
+    <<: *node
+    hostname: control-2
+    env_file:
+      - ./${WHITEWATER_STAGING_CERTS_DIR:-.staging-certs}/control-2.env
+    ports:
+      - "${WHITEWATER_STAGING_BIND_HOST:-127.0.0.1}:${WHITEWATER_STAGING_PORT_2:-7472}:7070"
+      - "${WHITEWATER_STAGING_MTLS_BIND_HOST:-127.0.0.1}:${WHITEWATER_STAGING_MTLS_PORT_2:-7572}:7271"
+    environment:
+      <<: *node-environment
+      WHITEWATER_NODE_ID: whitewater-staging-2
+      WHITEWATER_CONTROL_NODE_ID: 2
+      WHITEWATER_ADVERTISE_URL: http://control-2:7070
+      WHITEWATER_FAILURE_DOMAIN: ${WHITEWATER_FD_2:-zone-b}
+    volumes:
+      - ./${WHITEWATER_STAGING_CERTS_DIR:-.staging-certs}:/certs:ro
+      - staging-control-2-data:/var/lib/whitewater
+      - staging-backups:/var/lib/whitewater-backups
+
+  control-3:
+    <<: *node
+    hostname: control-3
+    env_file:
+      - ./${WHITEWATER_STAGING_CERTS_DIR:-.staging-certs}/control-3.env
+    ports:
+      - "${WHITEWATER_STAGING_BIND_HOST:-127.0.0.1}:${WHITEWATER_STAGING_PORT_3:-7473}:7070"
+      - "${WHITEWATER_STAGING_MTLS_BIND_HOST:-127.0.0.1}:${WHITEWATER_STAGING_MTLS_PORT_3:-7573}:7271"
+    environment:
+      <<: *node-environment
+      WHITEWATER_NODE_ID: whitewater-staging-3
+      WHITEWATER_CONTROL_NODE_ID: 3
+      WHITEWATER_ADVERTISE_URL: http://control-3:7070
+      WHITEWATER_FAILURE_DOMAIN: ${WHITEWATER_FD_3:-zone-c}
+    volumes:
+      - ./${WHITEWATER_STAGING_CERTS_DIR:-.staging-certs}:/certs:ro
+      - staging-control-3-data:/var/lib/whitewater
+      - staging-backups:/var/lib/whitewater-backups
+
+  tls-proxy:
+    image: caddy:2.8-alpine
+    profiles: ["tls-proxy"]
+    restart: unless-stopped
+    depends_on:
+      control-1:
+        condition: service_healthy
+      control-2:
+        condition: service_healthy
+      control-3:
+        condition: service_healthy
+    ports:
+      - "${WHITEWATER_STAGING_TLS_BIND_HOST:-127.0.0.1}:${WHITEWATER_STAGING_TLS_PORT:-8443}:8443"
+    volumes:
+      - ./deploy/staging/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./${WHITEWATER_STAGING_CERTS_DIR:-.staging-certs}:/certs:ro
+
+volumes:
+  staging-control-1-data:
+  staging-control-2-data:
+  staging-control-3-data:
+  staging-backups:

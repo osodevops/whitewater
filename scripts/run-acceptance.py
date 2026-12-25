@@ -113,7 +113,7 @@ HOTKEYS = ("test-hot-keys.py",)
 # The disk-full fault scenario owns the 7671-7673 port block and its
 # `whitewater-disk-full` project — disjoint from every other lane.
 DISK_FULL = ("test-disk-full.py",)
-MIXED_VERSION = ("test-mixed-version-upgrade.py",)
+MIXED_VERSION = ("test-mixed-version-upgrade.py", "test-staging-compose.py")
 
 # Verify lanes past the first publish on their own port base and subnet so a
 # single Docker host can run several fixtures; these ranges are disjoint
@@ -307,7 +307,7 @@ def compose_file_projects() -> list[tuple[str, str]]:
     swept — they belong to the user's Riverbed, not the test fixture."""
     projects = []
     for path in sorted(ROOT.glob("compose.*.yml")):
-        if path.name == "compose.cluster.yml":
+        if path.name in ("compose.cluster.yml", "compose.staging.yml"):
             continue
         match = re.search(r"^name:\s*(\S+)", path.read_text(encoding="utf-8"), re.MULTILINE)
         if match:
@@ -317,6 +317,7 @@ def compose_file_projects() -> list[tuple[str, str]]:
     projects.append(("compose.mtls.yml", "whitewater-mtls"))
     projects.append(("compose.pipe.yml", "whitewater-pipe"))
     projects.append(("compose.storage-join.yml", "whitewater-join"))
+    projects.append(("compose.staging.yml", "whitewater-staging-test"))
     return projects
 
 
