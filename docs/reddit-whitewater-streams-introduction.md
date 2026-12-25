@@ -238,8 +238,7 @@ There is no supported single-Node Riverbed that quietly presents weaker durabili
 
 Whitewater's target baseline is narrow:
 
-- TLS for all client and inter-Node traffic
-- No plaintext production listener
+- Certificate-pinned mTLS for inter-Node traffic (boot default); TLS for client traffic (currently via external TLS ingress/proxy; native client TLS listener pending)
 - Scoped, rotatable API-key identities
 - Predictable inherited capability policy through Domains
 - Audit events for administrative mutations

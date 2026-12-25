@@ -4,7 +4,7 @@
 
 Whitewater is a Rust-based streaming platform and distributed database designed around a straightforward idea: **your choice of language should not decide which parts of the platform you can use.** Rust, Python, Java, C#/.NET, Node.js/TypeScript, and Go belong to the same product from the outset — not one flagship streaming library and five producer/consumer clients.
 
-**Status:** Product positioning and cross-language design contract. SDK implementations and a shared protocol specification exist; full feature parity is a release requirement, not a claim that every capability has already passed every language's tests. Pipes, windows, stateful processing, and failure recovery must be checked against the capability and conformance evidence for the particular SDK/server versions. See the [technical client contract](streams-clients.md) and [shared SDK specification](../sdk/spec/README.md).
+**Status:** Implemented across all six languages (pre-release from source). All six official SDKs — Rust, Java, Go, C#/.NET, Node.js/TypeScript, and Python — pass the same **22/22 live conformance and chaos scenarios** against a three-Node Riverbed in CI (see the [SDK support matrix](sdk-support-matrix.md), [technical client contract](streams-clients.md), and [shared SDK specification](../sdk/spec/README.md)). Open pre-GA items: Python currently ships a synchronous client only (`asyncio` pending), Go/.NET/Node/Python still default to JSON appends while Java and Rust default to binary `FSA1`/`FSB1`, and package registry artifacts (crates.io, Maven Central, PyPI, npm, NuGet) have not yet been published.
 
 ## Kafka has clients in many languages. Kafka Streams is a different proposition.
 

@@ -4,6 +4,10 @@ Whitewater is a clean-sheet distributed database and partitionless streaming pla
 
 Design documents:
 
+- [Production readiness review & launch assessment](docs/production-readiness-review.md)
+- [Marketing overview & Kafka comparison](docs/marketing-whitewater-vs-kafka.md)
+- [Performance benchmarks vs. Apache Kafka](docs/performance-testing.md)
+- [Six-language SDK support matrix](docs/sdk-support-matrix.md)
 - [Living tasks and milestones](docs/tasks.md)
 - [Active Range replication contract](docs/active-range-replication.md)
 - [Sequence diagrams for writes, reads, retries, ownership, and Readers](docs/sequence-diagrams.md)
@@ -22,31 +26,19 @@ Design documents:
 - [Whitewater Control Language v0](docs/wcl.md)
 - [Whitewater architecture](docs/kafka-successor-architecture.md)
 
-This repository contains a replicated streaming correctness foundation, internal multi-range routing, and an early dynamic-membership prototype:
+This repository contains the Whitewater Rust server (`whitewater`), CLI (`wwctl`), OpenRaft Control Plane, replicated Active Range storage engine, StateStore/Index/Pipe runtimes, and cross-language conformance suite:
 
-- Durable checksummed binary append log
-- Active Range storage with atomic state, persisted durability positions and Writer deduplication, committed segment rotation, torn-tail recovery, and safe uncommitted-tail truncation
-- Isolated local Fjall Index prototype with transactional current-state primary rows and shared secondary entries; not wired to replicated Feed commits or public Index queries
-- Consensus-persisted fixed RF3 Active Range placement with epoch-fenced ownership and authenticated inspection
-- Authenticated bounded internal replica append protocol with exact-frame durability, checksum validation, position fencing, and structured rejection
-- Owner-side concurrent RF3 replication with two-of-three durable frame and CommitPosition evidence before success
-- Topology-free committed Feed reads with authenticated cross-Node owner retrieval, indexed single-range paging, and prototype durable multi-range named Reader frontiers; public/temporary long-history continuation and split/merge frontier translation remain planned
-- Automatic sustained owner-failure recovery with authenticated progress collection, consensus epoch transfer, stale-owner fencing, committed-prefix preservation, and tail truncation
-- Automatic restarted-replica catch-up with bounded exact-frame transfer, checksum verification, deduplication rebuild, corruption quarantine, and readiness gating
-- Development-only authenticated Append Owner movement after verified frozen-boundary catch-up, with isolated three-Node live acceptance; production inter-Node mTLS and drain remain unfinished
-- Hierarchical Feed namespaces with a prototype legacy stream API
-- Opaque stream-scoped Cursors with independent Reader positions
-- Nanosecond `event_time_ns` and `ingest_time_ns` with legacy millisecond decoding
-- Producer identity and sequence deduplication
-- Read-after-cursor HTTP API
-- DNS-seeded node discovery, heartbeats, expiry, and graceful leave
-- WCL v0 controller for Domains, Feeds, Writers, Readers, declared-only Subscriptions, Roles, namespace grants, rename, seek, show, describe, explain, and safe drop; shared Subscription delivery is not implemented
-- Optional certificate-pinned mTLS listener for internal Subscription progress, without shared-key downgrade in that mode; quorum recovery, signed forwarded votes, and Riverbed-wide production transport security remain open
-- Persistent OpenRaft Control Plane with three-voter majority commit, leader election, follower forwarding, and restart recovery
-- Persisted local prototype catalog fallback and `wwctl` command runner
-- Three-Node and arbitrary-scale Docker development environments
+- **Replicated Active Range storage:** Checksummed binary append log (BLAKE3/CRC32, optional LZ4), strict per-append `fsync` by default (configurable interval), committed segment rotation, torn-tail recovery, corrupt-replica quarantine, owner-side concurrent RF3 replication with fixed 2-of-3 durable frame + `CommitPosition` evidence, automatic owner-failure recovery, and restarted-replica catch-up
+- **Online range lifecycle:** Live manual/auto-split, cold merge, rollback, follower movement, owner movement, and storage Node join/drain — invisible behind opaque Feed-scoped Cursors
+- **OpenRaft Control Plane:** 3-voter majority commit with snapshot sidecar persistence, leader election, follower forwarding, online learner catch-up, quorum-safe voter replacement, and audited RBAC (`Role`, `Grant`, `IssueApiKey`, `RevokeApiKey`)
+- **Readers & rebalance-free Subscriptions:** Named Subscriptions backed by RF3 Fjall progress shards and incremental epoch-fenced work leases (`join`, `claim`, `renew`, `release`, `transfer`, `seek`), plus `DELIVERY DELAY` and `MAX DELIVERY ATTEMPTS ... THEN QUARANTINE|SKIP`; standalone `FeedReader` sessions with piggybacked `fetchAndAck`, bounded exact-key/event-time/Metadata search, and cursor lookup
+- **First-class RF3 StateStores & Secondary Indexes:** Feed-derived and manual StateStores with primary-key lookups, unique and non-unique secondary indexes (`exact`, `prefix`, `range`), applied-Cursor freshness, and shadow rebuilds
+- **Server-driven Pipes & atomic effects:** Managed `Forward`, `Enrich`, and Event-Time `Window` (`COUNT`, `SUM`, `AVG` with watermarks, grace, `MAX_LATE`, `EMIT TO FEED`, `LIMIT KEYS`, `LIMIT BYTES`) running on epoch-fenced compute leases with atomic consume-declare-apply effects
+- **Lifecycle, compliance & DR:** Domain/Feed-inherited History Policies (`expire_after_ns`, `max_retained_bytes`, `tier_after_ns`), Legal Holds, per-Feed ChaCha20-Poly1305 encryption with instant `ERASE FEED` crypto-shredding, `ObjectStore` tiering (`FileSystemObjectStore`), crash-consistent backups, and built-in cross-cluster **Riverbed Links & Distributaries** (Feeds and manual StateStores)
+- **Security & diagnostics:** Certificate-pinned inter-Node mTLS is the boot default (`WHITEWATER_INTERNAL_TRANSPORT=mtls`, isolating all `/internal/*` routes on a dedicated mTLS listener), unified demand/hot-key telemetry, redacted support bundles, and 7 read-only MCP diagnostic tools (`/v1/mcp`)
+- **Six equal official SDKs:** Rust, Java, Go, C#/.NET, Node.js/TypeScript, and Python — all passing 22/22 live conformance + chaos scenarios in CI, with built-in client-side Schema Registry (`whitewater.schema.registry` supporting JSON Schema, Avro, and Protobuf)
 
-The standard three-Node Riverbed uses Raft consensus for control metadata and two-of-three durable Active Range quorum commits for Feed writes. This is still a prototype: production transport security, scalable cross-Node Feed reads, complete movement and drain, and broader failure acceptance remain unfinished.
+**Pre-1.0 status & honest boundaries:** Core streaming, state, Pipes, and all six SDKs are operational and verified across 844 Rust tests and 36 live Docker acceptance scripts in CI. Before deploying unconditionally to production, review [docs/production-readiness-review.md](docs/production-readiness-review.md) and [docs/tasks.md](docs/tasks.md) (standalone Reader progress still commits through the Control Plane catalog, client-facing TLS currently sits at an external proxy/ingress, per-Feed DEKs live in catalog state awaiting KMS/HSM wrapping, tiering has a filesystem backend awaiting S3, live autoscaling/12-24 Node proofs and true `N-1 -> N` upgrade images remain open, and package releases are not yet tagged).
 
 ## Run a development Riverbed
 

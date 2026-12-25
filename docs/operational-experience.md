@@ -575,7 +575,7 @@ whitewater.upgrade.plan
 whitewater.dr.status
 ```
 
-Mutating MCP tools must require explicit authorization and confirmation, and they must invoke the same idempotent control APIs as every other client. MCP is not the consensus, reconciliation, or real-time autoscaling protocol. The proposed [Whitewater Operations Advisor](operations-advisor.md) expands this read-only-first interface into evidence-backed investigation, schedule learning, and policy-gated remediation; it is not implemented yet.
+Mutating MCP tools must require explicit authorization and confirmation, and they must invoke the same idempotent control APIs as every other client. MCP is not the consensus, reconciliation, or real-time autoscaling protocol. The [Whitewater Operations Advisor](operations-advisor.md) read-only diagnostic foundation (`POST /v1/mcp` with 7 tools, `/v1/admin/diagnostics/{explain,recommend,signals}`, 7-day rolling demand baseline, support bundles, and human-approved action ledger) is implemented; historical time-series/log retrieval, Kubernetes/network correlation, recurrence/cost modeling, and adversarial verification remain open.
 
 ## Research sources and lessons
 

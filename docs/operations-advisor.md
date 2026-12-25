@@ -1,6 +1,6 @@
 # Whitewater Operations Advisor
 
-> Proposed agentic analysis and **policy-gated** assistance for operating a Riverbed. The diagnostic foundation this document depends on is implemented: `POST /v1/admin/diagnostics/explain` serves the versioned, correlated health explanation below. The Advisor reasoning, MCP adapter, and policy-gated actions described here remain design and roadmap items, **not implemented services**.
+> Partially implemented: the read-only diagnostic surface (`POST /v1/admin/diagnostics/explain`, `/recommend`, `/signals`, 7-day rolling demand baseline), **7 read-only MCP tools at `POST /v1/mcp`**, and the policy-allowlisted, human-approval-gated action ledger are implemented and tested. Remaining roadmap items: historical time-series / redacted log & trace stores, external Kubernetes/network evidence correlation, LLM inference integration, weekly recurrence/drift detection, and the adversarial/prompt-injection/tenant-isolation/outage test suite.
 
 ## Why it exists
 

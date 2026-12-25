@@ -4,7 +4,7 @@
 
 ## Status and purpose
 
-**Proposed design, not implemented.** This document develops the Node-facing experience of the [Whitewater Operations Advisor](operations-advisor.md). It is the same Advisor, authorization model, diagnostic schemas, and action policy — not a second AI service or control plane. Delivery belongs to Milestone 10 in [tasks](tasks.md); it does not replace the current implementation focus.
+**Foundation implemented; external AI/inference integration remains planned.** Any authorized Node now exposes `POST /v1/admin/diagnostics/{explain,recommend,signals}` and 7 read-only MCP tools at `POST /v1/mcp`, plus the policy-allowlisted, human-approval-gated action ledger. This document describes the full [Whitewater Operations Advisor](operations-advisor.md) experience; historical log/trace retrieval, Kubernetes correlation, model integration, and the adversarial safety suite remain open under Milestone 10 in [tasks](tasks.md).
 
 The problem is operational context: a Writer retries, a Pipe stops producing, or a Node cannot drain, but the explanation is spread across metrics, logs, storage state, and control decisions. Node AI Assist should reduce the work of gathering and interpreting that evidence. Deterministic services still own replication, placement, recovery, admission, and safe scaling.
 

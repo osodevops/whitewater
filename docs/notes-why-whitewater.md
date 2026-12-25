@@ -55,7 +55,7 @@ riverbed -> domain -> feed -> key -> cursor -> subscription
 - **Keys define ordering.** Same Feed, same Key, accepted order — that is the whole public ordering contract. Internal ranges may split, merge, and move; applications never see a RangeId.
 - **Cursors are opaque.** A position is a token you keep, not an address you compute with. Storage can reorganize underneath it.
 - **Subscriptions lease work incrementally.** A failed reader forfeits small epoch-fenced leases; nobody else's work stops for a global rebalance.
-- **Safe defaults are the protocol.** Three nodes minimum, three replicas, quorum writes, TLS everywhere, scoped API keys. Durability is not a configuration achievement.
+- **Safe defaults are the protocol.** Three nodes minimum, three replicas, quorum writes, certificate-pinned inter-Node mTLS by default (client TLS via ingress/proxy today, native listener pending), scoped API keys. Durability is not a configuration achievement.
 - **One Rust binary.** Predictable tail latency, low memory, no GC — and one artifact to operate.
 - **Six SDKs, one contract.** Rust, Python, Java, C#, Node.js/TypeScript, and Go implement the same versioned wire protocol and run the same conformance corpus against a live three-Node Riverbed. Parity is tested, not asserted.
 
@@ -63,6 +63,6 @@ And the UI story comes full circle: Whitewater UI carries the Streamyard workflo
 
 ## An honest status line
 
-Whitewater is a working prototype with a loud docs trail, not a finished product claiming victory. The architecture in [kafka-successor-architecture.md](kafka-successor-architecture.md) is the contract being implemented; [tasks.md](tasks.md) tracks what is proven versus planned, and the docs deliberately mark **Live**, **In progress**, and **Planned** separately. Where a guarantee is not yet fault-tested, the docs say so — that honesty is itself one of the design requirements, because the platform it replaces suffered most where its guarantees were implied rather than proven.
+Whitewater is an operational pre-1.0 platform with an honest engineering trail, not a finished product claiming premature victory (see [production-readiness-review.md](production-readiness-review.md)). The architecture in [kafka-successor-architecture.md](kafka-successor-architecture.md) is the contract being implemented; [tasks.md](tasks.md) tracks what is proven versus planned, and the docs deliberately mark **Live**, **In progress**, and **Planned** separately. Where a guarantee is not yet fault-tested, the docs say so — that honesty is itself one of the design requirements, because the platform it replaces suffered most where its guarantees were implied rather than proven.
 
 The short version of these notes: Kafka taught the industry what event infrastructure should do. Building the tools that sit on top of it taught where the contract went wrong. Whitewater is what happens when you take both lessons seriously and start the contract over.

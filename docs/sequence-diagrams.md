@@ -4,13 +4,13 @@
 
 ## Status legend
 
-- **Implemented:** available in the current three-Node prototype.
-- **Next:** the current implementation milestone.
+- **Implemented:** shipped and verified by unit + live multi-Node acceptance tests in CI.
+- **Partial:** working live with documented pre-GA boundaries in [production-readiness-review.md](production-readiness-review.md).
 - **Planned:** architecture direction, not current behavior.
 
 ## Append through any Node
 
-**Status: Implemented through M1.7.**
+**Status: Implemented.**
 
 The application sends only Feed, Key, payload, Metadata, event time, and stable Writer/request identity. Physical topology remains internal.
 
@@ -118,7 +118,7 @@ Whitewater does not weaken durability settings to keep accepting writes.
 
 ## Committed-only application read
 
-**Status: Implemented through M1.8.**
+**Status: Implemented.**
 
 ```mermaid
 sequenceDiagram
@@ -138,7 +138,7 @@ The replicated Feed path is exposed at `GET /v1/feeds/records`. The legacy `/v1/
 
 ## Why uncommitted frames remain hidden
 
-**Status: Storage rule implemented; public Feed read path is M1.8.**
+**Status: Implemented (storage rule + committed-only public Feed read path).**
 
 ```mermaid
 sequenceDiagram
@@ -160,7 +160,7 @@ A replica may physically contain an uncommitted tail. Physical presence is not p
 
 ## Ownership transfer and stale-owner fencing
 
-**Status: Automatic sustained-failure recovery, consensus transfer, epoch fencing, and tail reconciliation implemented through M1.9.**
+**Status: Implemented (automatic sustained-failure recovery, consensus transfer, epoch fencing, and tail reconciliation).**
 
 ```mermaid
 sequenceDiagram
@@ -180,9 +180,9 @@ sequenceDiagram
 
 Only a Control Plane committed transition may increase the ownership epoch.
 
-## Future shared Subscription readers
+## Shared Subscription readers
 
-**Status: Planned — Reader sessions are M3; durable Subscription leases are M7.**
+**Status: Implemented (RF3 Subscription progress + incremental epoch-fenced member leases; see [production-readiness-review.md](production-readiness-review.md) for remaining pre-GA items).**
 
 ```mermaid
 sequenceDiagram
@@ -219,7 +219,7 @@ flowchart LR
     ReplicaB --> Commit
     Commit -->|Yes| Success[MessageId + Cursor]
     Commit -->|No| Failure[No success]
-    Success -.->|M1.8| Read[Committed-only Feed reads]
+    Success --> Read[Committed-only Feed reads]
 ```
 
 | Capability | Status |
@@ -230,7 +230,7 @@ flowchart LR
 | Two-of-three majority commit | Implemented |
 | Cross-Node idempotent retry | Implemented |
 | Committed-only application Feed reads | Implemented |
-| Automatic owner failure recovery | Planned: M1.9 |
-| Replica catch-up and repair | Planned: M1.10 |
-| Reader sessions | Planned: M3 |
-| Shared durable Subscriptions | Planned: M7 |
+| Automatic owner failure recovery | Implemented |
+| Replica catch-up and repair | Implemented |
+| Reader sessions | Implemented (catalog frontier; RF3 shard wiring open) |
+| Shared durable Subscriptions | Implemented (RF3 progress + incremental leases) |
