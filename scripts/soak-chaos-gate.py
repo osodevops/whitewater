@@ -2,11 +2,13 @@
 """Gated soak + chaos verification harness for a disposable 3-Node RF3 Riverbed.
 
 Drives concurrent batched RF3 appends, durable RF3 FeedReader progress commits,
-and tail-following temporary reads while periodically injecting real Docker
-faults (follower restart, active range owner restart, and alias-preserving
-network partition/heal). Enforces hard durability, convergence, throughput-tail,
-and memory-bound invariants, and writes machine-readable JSON + Markdown
-verification artifacts.
+and full-history temporary read verification while periodically injecting real
+Docker faults (follower restart, active range owner restart, and
+alias-preserving network partition/heal). Uses compact per-writer bitsets
+(`KeyBitset`) and bounded reservoir latency sampling so multi-hour runs stay
+under a few MiB of harness memory, enforces hard durability, convergence,
+throughput-tail, and memory-bound invariants, and writes machine-readable JSON
++ Markdown verification artifacts.
 """
 from __future__ import annotations
 
@@ -16,6 +18,9 @@ import dataclasses
 import datetime
 import json
 import os
+import random
+import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -33,6 +38,139 @@ BASE_PORT = int(os.environ.get("SOAK_BASE_PORT", "7781"))
 SUBNET = os.environ.get("SOAK_SUBNET", "10.250.246.0/24")
 KEY = os.environ.get("WHITEWATER_ADMIN_API_KEY", "whitewater-local-development-admin-key")
 ENDPOINTS = [f"http://localhost:{BASE_PORT + i}" for i in range(3)]
+SOAK_RUST_LOG = os.environ.get("SOAK_RUST_LOG", "whitewater=warn,tower_http=warn")
+
+
+class KeyBitset:
+    """Compact exact key-membership tracker for `w{writer}-k{seq}` soak keys.
+
+    Stores 1 bit per sequence index per writer (~1.25 MiB per 10M keys) rather
+    than materializing millions of Python `str` objects in a `set`.
+    """
+
+    def __init__(self, writers: int) -> None:
+        if writers <= 0:
+            raise ValueError("writers must be positive")
+        self._bits: list[bytearray] = [bytearray() for _ in range(writers)]
+        self._count: int = 0
+
+    @property
+    def writers(self) -> int:
+        return len(self._bits)
+
+    def _ensure_capacity(self, w_idx: int, bit_index: int) -> bytearray:
+        buf = self._bits[w_idx]
+        needed = (bit_index >> 3) + 1
+        if len(buf) < needed:
+            # Grow geometrically to avoid O(n^2) reallocations.
+            new_len = max(needed, len(buf) * 2, 1024)
+            buf.extend(b"\x00" * (new_len - len(buf)))
+        return buf
+
+    def mark_bit(self, w_idx: int, seq: int) -> bool:
+        if not (0 <= w_idx < len(self._bits)) or seq < 0:
+            return False
+        buf = self._ensure_capacity(w_idx, seq)
+        byte_i = seq >> 3
+        mask = 1 << (seq & 7)
+        if buf[byte_i] & mask:
+            return False
+        buf[byte_i] |= mask
+        self._count += 1
+        return True
+
+    def mark_range(self, w_idx: int, start_seq: int, count: int) -> int:
+        if count <= 0 or not (0 <= w_idx < len(self._bits)) or start_seq < 0:
+            return 0
+        self._ensure_capacity(w_idx, start_seq + count - 1)
+        added = 0
+        buf = self._bits[w_idx]
+        for seq in range(start_seq, start_seq + count):
+            byte_i = seq >> 3
+            mask = 1 << (seq & 7)
+            if not (buf[byte_i] & mask):
+                buf[byte_i] |= mask
+                added += 1
+        self._count += added
+        return added
+
+    @staticmethod
+    def parse_key(key: str) -> tuple[int, int] | None:
+        if not key.startswith("w"):
+            return None
+        sep = key.find("-k")
+        if sep <= 1:
+            return None
+        try:
+            return int(key[1:sep]), int(key[sep + 2 :])
+        except ValueError:
+            return None
+
+    def mark_key(self, key: str) -> bool:
+        parsed = self.parse_key(key)
+        if parsed is None:
+            return False
+        return self.mark_bit(parsed[0], parsed[1])
+
+    def count(self) -> int:
+        return self._count
+
+    def clone(self) -> "KeyBitset":
+        copy = KeyBitset(len(self._bits))
+        copy._bits = [bytearray(b) for b in self._bits]
+        copy._count = self._count
+        return copy
+
+    def missing_from(self, observed: "KeyBitset") -> int:
+        """Exact number of keys marked in `self` that are absent from `observed`."""
+        missing = 0
+        for w_idx, exp in enumerate(self._bits):
+            obs = observed._bits[w_idx] if w_idx < len(observed._bits) else b""
+            exp_len = len(exp)
+            obs_len = len(obs)
+            common = min(exp_len, obs_len)
+            if common:
+                e_int = int.from_bytes(exp[:common], "little")
+                o_int = int.from_bytes(obs[:common], "little")
+                missing += (e_int & ~o_int).bit_count()
+            if exp_len > common:
+                missing += int.from_bytes(exp[common:], "little").bit_count()
+        return missing
+
+
+class LatencyReservoir:
+    """Bounded reservoir sampler (Algorithm R) for p50/p95 batch latencies."""
+
+    def __init__(self, max_samples: int = 20_000, seed: int = 0x50A4) -> None:
+        self._max = max(1, max_samples)
+        self._rng = random.Random(seed)
+        self._samples: list[float] = []
+        self._seen: int = 0
+
+    def add(self, value_ms: float) -> None:
+        self._seen += 1
+        if len(self._samples) < self._max:
+            self._samples.append(value_ms)
+        else:
+            idx = self._rng.randint(0, self._seen - 1)
+            if idx < self._max:
+                self._samples[idx] = value_ms
+
+    @property
+    def sample_count(self) -> int:
+        return len(self._samples)
+
+    @property
+    def total_seen(self) -> int:
+        return self._seen
+
+    def percentiles(self) -> tuple[float, float]:
+        if not self._samples:
+            return 0.0, 0.0
+        ordered = sorted(self._samples)
+        p50 = statistics.median(ordered)
+        p95 = ordered[min(len(ordered) - 1, int(len(ordered) * 0.95))]
+        return float(p50), float(p95)
 
 
 @dataclasses.dataclass
@@ -46,6 +184,8 @@ class GateThresholds:
 def evaluate_gate(summary: dict[str, Any], thresholds: GateThresholds | None = None) -> tuple[bool, list[str]]:
     t = thresholds or GateThresholds()
     failures: list[str] = []
+    if summary.get("interrupted"):
+        failures.append("soak run was interrupted by signal before completing target duration")
     if summary.get("acked_writes", 0) <= 0:
         failures.append("zero acknowledged writes committed during soak")
     missing = int(summary.get("missing_keys", 0))
@@ -72,6 +212,8 @@ def evaluate_gate(summary: dict[str, Any], thresholds: GateThresholds | None = N
 
 def render_markdown_report(summary: dict[str, Any], passed: bool, failures: list[str]) -> str:
     status = "PASS" if passed else "FAIL"
+    target_rps = summary.get("target_rps", 0)
+    pace_note = f", target pace `{target_rps}` rec/s" if target_rps else ", unthrottled"
     lines = [
         f"# Whitewater Soak & Chaos Verification Report ({status})",
         "",
@@ -79,8 +221,8 @@ def render_markdown_report(summary: dict[str, Any], passed: bool, failures: list
         f"- **Git SHA:** `{summary.get('git_sha', 'unknown')}`",
         f"- **Duration:** `{summary['duration_s']:.1f}s` (target `{summary['target_duration_s']}s`)",
         f"- **Topology:** 3-Node RF3 OpenRaft Control Plane (`{summary['project']}`)",
-        f"- **Workload:** `{summary['writers']}` concurrent writers (batch `{summary['batch_size']}`), "
-        f"durable RF3 `FeedReader` + tail reader, chaos interval `{summary['chaos_interval_s']}s`",
+        f"- **Workload:** `{summary['writers']}` concurrent writers (batch `{summary['batch_size']}`{pace_note}), "
+        f"durable RF3 `FeedReader` + full-scan verifier, chaos interval `{summary['chaos_interval_s']}s`",
         "",
         "## Gate Metrics",
         "",
@@ -116,6 +258,7 @@ def _compose_env() -> dict[str, str]:
     env["WHITEWATER_VERIFY_PORT_2"] = str(BASE_PORT + 1)
     env["WHITEWATER_VERIFY_PORT_3"] = str(BASE_PORT + 2)
     env["WHITEWATER_VERIFY_SUBNET"] = SUBNET
+    env["RUST_LOG"] = SOAK_RUST_LOG
     return env
 
 
@@ -130,6 +273,18 @@ def compose(*args: str, timeout: int = 300) -> str:
     if proc.returncode != 0:
         raise RuntimeError(f"docker compose {' '.join(args)} failed:\n{proc.stdout}\n{proc.stderr}")
     return proc.stdout
+
+
+def disk_free_gib(path: str = "/") -> float:
+    try:
+        return shutil.disk_usage(path).free / (1024.0 ** 3)
+    except OSError:
+        return -1.0
+
+
+def log(msg: str) -> None:
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M:%S")
+    print(f"[{ts} UTC] {msg}", flush=True)
 
 
 def http_json(endpoint: str, path: str, method: str = "GET", body: Any = None, timeout: float = 20.0) -> tuple[int, dict[str, Any]]:
@@ -247,40 +402,43 @@ def inject_chaos_fault(action: str, feed: str) -> tuple[str, float]:
     return target, time.monotonic() - t0
 
 
-def fetch_all_temp(feed: str, timeout_s: float = 180.0) -> set[str]:
+def fetch_all_temp(feed: str, writers: int, timeout_s: float = 300.0) -> KeyBitset:
+    """Resumable full-Feed scan streaming keys directly into a compact KeyBitset."""
     deadline = time.monotonic() + timeout_s
+    keys = KeyBitset(writers)
+    cursor = ""
+    ep_idx = 0
+    pages = 0
     last_err = None
     while time.monotonic() < deadline:
-        keys: set[str] = set()
-        cursor = ""
-        err = None
-        while True:
-            st, page = http_json(
-                ENDPOINTS[0],
-                "/v1/readers/temporary/fetch",
-                "POST",
-                {"feed": feed, "after": cursor or None, "limit": 1000, "wait_ms": 0},
-                timeout=30.0,
-            )
-            if st != 200:
-                err = (st, page)
-                break
-            recs = page.get("records", [])
-            for rec in recs:
-                keys.add(base64.b64decode(rec["key_base64"]).decode())
-            nxt = page.get("next_cursor") or ""
-            if not recs or not nxt or nxt == cursor:
-                break
-            cursor = nxt
-        if err is None:
+        ep = ENDPOINTS[ep_idx % len(ENDPOINTS)]
+        st, page = http_json(
+            ep,
+            "/v1/readers/temporary/fetch",
+            "POST",
+            {"feed": feed, "after": cursor or None, "limit": 1000, "wait_ms": 0},
+            timeout=30.0,
+        )
+        if st != 200:
+            last_err = (ep, st, page)
+            ep_idx += 1
+            time.sleep(0.5)
+            continue
+        recs = page.get("records", [])
+        for rec in recs:
+            keys.mark_key(base64.b64decode(rec["key_base64"]).decode())
+        pages += 1
+        if pages % 500 == 0:
+            log(f"full-scan progress: {keys.count():,} keys verified ({pages} pages)")
+        nxt = page.get("next_cursor") or ""
+        if not recs or not nxt or nxt == cursor:
             return keys
-        last_err = err
-        time.sleep(1.0)
-    raise RuntimeError(f"fetch_all_temp failed: {last_err}")
+        cursor = nxt
+    raise RuntimeError(f"fetch_all_temp timed out after {keys.count()} keys: {last_err}")
 
 
-def drain_durable_reader(reader: str, already_seen: set[str], timeout_s: float = 180.0) -> set[str]:
-    seen = set(already_seen)
+def drain_durable_reader(reader: str, already_seen: KeyBitset, timeout_s: float = 300.0) -> KeyBitset:
+    seen = already_seen.clone()
     deadline = time.monotonic() + timeout_s
     epoch = None
     ep_idx = 0
@@ -291,7 +449,7 @@ def drain_durable_reader(reader: str, already_seen: set[str], timeout_s: float =
                     ep,
                     "/v1/readers/open",
                     "POST",
-                    {"request_id": str(uuid.uuid4()), "reader": reader, "capacity": 500},
+                    {"request_id": str(uuid.uuid4()), "reader": reader, "capacity": 1000},
                 )
                 if st == 200:
                     epoch = body["session_epoch"]
@@ -304,7 +462,7 @@ def drain_durable_reader(reader: str, already_seen: set[str], timeout_s: float =
             ep,
             "/v1/readers/fetch",
             "POST",
-            {"request_id": str(uuid.uuid4()), "reader": reader, "session_epoch": epoch, "limit": 500, "wait_ms": 0},
+            {"request_id": str(uuid.uuid4()), "reader": reader, "session_epoch": epoch, "limit": 1000, "wait_ms": 0},
             timeout=30.0,
         )
         if st != 200:
@@ -320,7 +478,7 @@ def drain_durable_reader(reader: str, already_seen: set[str], timeout_s: float =
                 continue
             return seen
         for rec in recs:
-            seen.add(base64.b64decode(rec["key_base64"]).decode())
+            seen.mark_key(base64.b64decode(rec["key_base64"]).decode())
         cur = page.get("delivered_cursor") or recs[-1]["cursor"]
         ack_ok = False
         for ep in ENDPOINTS:
@@ -338,13 +496,91 @@ def drain_durable_reader(reader: str, already_seen: set[str], timeout_s: float =
     return seen
 
 
+def _write_reports(args: argparse.Namespace, summary: dict[str, Any], passed: bool, failures: list[str]) -> str:
+    md = render_markdown_report(summary, passed, failures)
+    if args.report_json:
+        args.report_json.parent.mkdir(parents=True, exist_ok=True)
+        args.report_json.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    if args.report_md:
+        args.report_md.parent.mkdir(parents=True, exist_ok=True)
+        args.report_md.write_text(md, encoding="utf-8")
+    return md
+
+
+def _build_summary(
+    *,
+    git_sha: str,
+    args: argparse.Namespace,
+    elapsed_total: float,
+    acked_writes: int,
+    p50: float,
+    p95: float,
+    interval_counts: list[int],
+    rss_baseline: dict[str, float],
+    rss_peak: dict[str, float],
+    chaos_events: list[dict[str, Any]],
+    verified_keys: int,
+    missing_keys: int,
+    reader_verified_keys: int,
+    reader_missing_keys: int,
+    interrupted: bool = False,
+) -> dict[str, Any]:
+    half = max(1, len(interval_counts) // 2)
+    first_avg = sum(interval_counts[:half]) / half if interval_counts else 1.0
+    last_avg = sum(interval_counts[half:]) / max(1, len(interval_counts) - half) if interval_counts else 1.0
+    tail_ratio = (last_avg / first_avg) if first_avg > 0 else 1.0
+    peak_rss = max(rss_peak.values()) if rss_peak else 0.0
+    max_growth = max((rss_peak[k] - rss_baseline.get(k, rss_peak[k])) for k in rss_peak) if rss_peak else 0.0
+    return {
+        "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "git_sha": git_sha,
+        "project": PROJECT,
+        "target_duration_s": args.duration,
+        "duration_s": round(elapsed_total, 2),
+        "interrupted": interrupted,
+        "writers": args.writers,
+        "batch_size": args.batch_size,
+        "target_rps": args.target_rps,
+        "chaos_interval_s": args.chaos_interval,
+        "acked_writes": acked_writes,
+        "avg_write_rps": round(acked_writes / max(0.001, elapsed_total), 2),
+        "write_p50_ms": round(p50, 2),
+        "write_p95_ms": round(p95, 2),
+        "verified_keys": verified_keys,
+        "missing_keys": missing_keys,
+        "reader_verified_keys": reader_verified_keys,
+        "reader_missing_keys": reader_missing_keys,
+        "chaos_injected": len(chaos_events),
+        "chaos_recovered": sum(1 for e in chaos_events if e["status"] == "recovered"),
+        "chaos_failures": sum(1 for e in chaos_events if e["status"] != "recovered"),
+        "chaos_events": chaos_events,
+        "tail_throughput_ratio": round(tail_ratio, 3),
+        "peak_rss_mb": round(peak_rss, 2),
+        "max_rss_growth_mb": round(max_growth, 2),
+    }
+
+
 def run_soak(args: argparse.Namespace) -> dict[str, Any]:
     git_sha = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip() or "unknown"
     build_args = ["up", "-d"] + ([] if args.no_build else ["--build"])
+    interrupted = threading.Event()
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        log(f"received signal {signum}; draining cleanly to flush soak report...")
+        interrupted.set()
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
     try:
+        log(f"starting 3-Node RF3 soak cluster ({PROJECT}, disk_free={disk_free_gib():.1f} GiB)...")
         compose("down", "-v", "--remove-orphans")
-        compose(*build_args, timeout=600)
+        compose(*build_args, timeout=900)
+        if args.prune_build_cache and not args.no_build:
+            subprocess.run(["docker", "builder", "prune", "--all", "--force"], capture_output=True, check=False)
+            log(f"pruned Docker build cache (disk_free={disk_free_gib():.1f} GiB)")
         wait_converged(timeout_s=240.0)
+        log("3-Node RF3 Control Plane converged; initializing soak feed, writers, and durable reader")
 
         suffix = f"{int(time.time())}{uuid.uuid4().hex[:4]}"
         domain = f"soak{suffix}"
@@ -360,17 +596,30 @@ def run_soak(args: argparse.Namespace) -> dict[str, Any]:
 
         stop = threading.Event()
         lock = threading.Lock()
-        expected_keys: set[str] = set()
-        batch_latencies_ms: list[float] = []
-        reader_seen: set[str] = set()
+        expected_keys = KeyBitset(args.writers)
+        reader_seen = KeyBitset(args.writers)
+        latencies = LatencyReservoir(max_samples=20_000)
         interval_counts: list[int] = []
         rss_baseline = sample_rss_mb()
         rss_peak = dict(rss_baseline)
+        payload_b64 = base64.b64encode(b"x" * args.payload_bytes).decode()
+        per_writer_batch_interval = (
+            (args.batch_size * args.writers) / float(args.target_rps)
+            if args.target_rps and args.target_rps > 0
+            else 0.0
+        )
 
         def writer_worker(w_idx: int, wname: str, epoch: int) -> None:
             seq = 0
+            next_due = time.monotonic() + (per_writer_batch_interval * w_idx / max(1, args.writers))
             while not stop.is_set():
-                keys = [f"w{w_idx}-k{seq + i:07d}" for i in range(args.batch_size)]
+                if per_writer_batch_interval > 0.0:
+                    delay = next_due - time.monotonic()
+                    if delay > 0.0 and stop.wait(delay):
+                        break
+                    next_due = max(time.monotonic(), next_due) + per_writer_batch_interval
+                batch_start = seq
+                keys = [f"w{w_idx}-k{batch_start + i:07d}" for i in range(args.batch_size)]
                 seq += args.batch_size
                 recs = [
                     {
@@ -379,7 +628,7 @@ def run_soak(args: argparse.Namespace) -> dict[str, Any]:
                         "session_epoch": epoch,
                         "event_time_ns": str(time.time_ns()),
                         "key_base64": base64.b64encode(k.encode()).decode(),
-                        "payload_base64": base64.b64encode(b"x" * args.payload_bytes).decode(),
+                        "payload_base64": payload_b64,
                         "metadata_base64": {},
                     }
                     for k in keys
@@ -398,8 +647,8 @@ def run_soak(args: argparse.Namespace) -> dict[str, Any]:
                 if committed:
                     elapsed_ms = (time.monotonic() - t0) * 1000.0
                     with lock:
-                        expected_keys.update(keys)
-                        batch_latencies_ms.append(elapsed_ms)
+                        expected_keys.mark_range(w_idx, batch_start, args.batch_size)
+                        latencies.add(elapsed_ms)
 
         def reader_worker() -> None:
             epoch = None
@@ -409,7 +658,7 @@ def run_soak(args: argparse.Namespace) -> dict[str, Any]:
                     for ep in ENDPOINTS:
                         st, body = http_json(
                             ep, "/v1/readers/open", "POST",
-                            {"request_id": str(uuid.uuid4()), "reader": reader, "capacity": 256},
+                            {"request_id": str(uuid.uuid4()), "reader": reader, "capacity": 1000},
                         )
                         if st == 200:
                             epoch = body["session_epoch"]
@@ -420,7 +669,7 @@ def run_soak(args: argparse.Namespace) -> dict[str, Any]:
                 ep = ENDPOINTS[ep_idx % len(ENDPOINTS)]
                 st, page = http_json(
                     ep, "/v1/readers/fetch", "POST",
-                    {"request_id": str(uuid.uuid4()), "reader": reader, "session_epoch": epoch, "limit": 256, "wait_ms": 200},
+                    {"request_id": str(uuid.uuid4()), "reader": reader, "session_epoch": epoch, "limit": 1000, "wait_ms": 200},
                 )
                 if st != 200:
                     ep_idx += 1
@@ -438,7 +687,7 @@ def run_soak(args: argparse.Namespace) -> dict[str, Any]:
                 if ast == 200:
                     with lock:
                         for rec in recs:
-                            reader_seen.add(base64.b64decode(rec["key_base64"]).decode())
+                            reader_seen.mark_key(base64.b64decode(rec["key_base64"]).decode())
                 else:
                     epoch = None
 
@@ -450,24 +699,69 @@ def run_soak(args: argparse.Namespace) -> dict[str, Any]:
         start_t = time.monotonic()
         end_t = start_t + args.duration
         next_chaos = start_t + args.chaos_interval if args.chaos_interval > 0 else float("inf")
+        next_progress = start_t + min(args.progress_interval, max(5.0, args.duration / 4.0))
+        next_checkpoint = start_t + 300.0
         chaos_cycle = ["restart_follower", "restart_owner", "partition_heal"]
         chaos_idx = 0
         chaos_events: list[dict[str, Any]] = []
         last_acked = 0
 
-        while time.monotonic() < end_t:
+        log(
+            f"soak started: duration={args.duration:.0f}s writers={args.writers} "
+            f"batch={args.batch_size} target_rps={args.target_rps or 'unthrottled'} "
+            f"chaos_interval={args.chaos_interval:.0f}s"
+        )
+
+        while time.monotonic() < end_t and not interrupted.is_set():
             time.sleep(min(5.0, max(0.2, end_t - time.monotonic())))
             with lock:
-                cur_acked = len(expected_keys)
+                cur_acked = expected_keys.count()
+                cur_reader = reader_seen.count()
             interval_counts.append(cur_acked - last_acked)
             last_acked = cur_acked
             for k, v in sample_rss_mb().items():
                 rss_peak[k] = max(rss_peak.get(k, 0.0), v)
                 rss_baseline.setdefault(k, v)
             now = time.monotonic()
-            if now >= next_chaos and (end_t - now) > 15.0:
+            if now >= next_progress:
+                elapsed = max(0.001, now - start_t)
+                peak_mb = max(rss_peak.values()) if rss_peak else 0.0
+                recovered = sum(1 for e in chaos_events if e["status"] == "recovered")
+                log(
+                    f"progress +{elapsed:.0f}s/{args.duration:.0f}s | acked={cur_acked:,} "
+                    f"({cur_acked / elapsed:,.1f} rec/s) | reader_seen={cur_reader:,} | "
+                    f"chaos={recovered}/{len(chaos_events)} | peak_rss={peak_mb:.1f}MiB | "
+                    f"disk_free={disk_free_gib():.1f}GiB"
+                )
+                next_progress = now + args.progress_interval
+            if now >= next_checkpoint and (args.report_json or args.report_md):
+                with lock:
+                    snap_acked = expected_keys.count()
+                    snap_reader = reader_seen.count()
+                    snap_p50, snap_p95 = latencies.percentiles()
+                partial = _build_summary(
+                    git_sha=git_sha,
+                    args=args,
+                    elapsed_total=now - start_t,
+                    acked_writes=snap_acked,
+                    p50=snap_p50,
+                    p95=snap_p95,
+                    interval_counts=list(interval_counts),
+                    rss_baseline=rss_baseline,
+                    rss_peak=rss_peak,
+                    chaos_events=list(chaos_events),
+                    verified_keys=0,
+                    missing_keys=0,
+                    reader_verified_keys=snap_reader,
+                    reader_missing_keys=0,
+                    interrupted=False,
+                )
+                _write_reports(args, partial, True, [])
+                next_checkpoint = now + 300.0
+            if now >= next_chaos and (end_t - now) > 15.0 and not interrupted.is_set():
                 action = chaos_cycle[chaos_idx % len(chaos_cycle)]
                 chaos_idx += 1
+                log(f"chaos #{chaos_idx} injecting {action} at +{now - start_t:.1f}s...")
                 try:
                     target, rec_s = inject_chaos_fault(action, feed)
                     chaos_events.append({
@@ -477,6 +771,7 @@ def run_soak(args: argparse.Namespace) -> dict[str, Any]:
                         "recovery_s": round(rec_s, 2),
                         "status": "recovered",
                     })
+                    log(f"chaos #{chaos_idx} {action} ({target}) recovered in {rec_s:.2f}s")
                 except Exception as exc:
                     chaos_events.append({
                         "elapsed_s": round(now - start_t, 2),
@@ -485,54 +780,44 @@ def run_soak(args: argparse.Namespace) -> dict[str, Any]:
                         "recovery_s": 0.0,
                         "status": f"failed: {exc}",
                     })
+                    log(f"chaos #{chaos_idx} {action} FAILED: {exc}")
                 next_chaos = time.monotonic() + args.chaos_interval
 
         stop.set()
         for th in threads:
             th.join(timeout=30.0)
         elapsed_total = time.monotonic() - start_t
+        acked_total = expected_keys.count()
+        log(f"writers stopped after {elapsed_total:.1f}s ({acked_total:,} acked writes); converging and verifying...")
         wait_converged(timeout_s=180.0)
 
-        verified = fetch_all_temp(feed)
-        missing = len(expected_keys - verified)
-        final_reader_seen = drain_durable_reader(reader, reader_seen)
-        reader_missing = len(expected_keys - final_reader_seen)
+        scan_timeout = max(300.0, acked_total / 1500.0)
+        verified = fetch_all_temp(feed, args.writers, timeout_s=scan_timeout)
+        missing = expected_keys.missing_from(verified)
+        log(f"temporary full-scan complete: {verified.count():,} verified, {missing} missing")
 
-        lat_sorted = sorted(batch_latencies_ms) or [0.0]
-        p50 = statistics.median(lat_sorted)
-        p95 = lat_sorted[min(len(lat_sorted) - 1, int(len(lat_sorted) * 0.95))]
-        half = max(1, len(interval_counts) // 2)
-        first_avg = sum(interval_counts[:half]) / half if interval_counts else 1.0
-        last_avg = sum(interval_counts[half:]) / max(1, len(interval_counts) - half) if interval_counts else 1.0
-        tail_ratio = (last_avg / first_avg) if first_avg > 0 else 1.0
-        peak_rss = max(rss_peak.values()) if rss_peak else 0.0
-        max_growth = max((rss_peak[k] - rss_baseline.get(k, rss_peak[k])) for k in rss_peak) if rss_peak else 0.0
+        final_reader_seen = drain_durable_reader(reader, reader_seen, timeout_s=scan_timeout)
+        reader_missing = expected_keys.missing_from(final_reader_seen)
+        log(f"durable FeedReader drain complete: {final_reader_seen.count():,} verified, {reader_missing} missing")
 
-        return {
-            "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "git_sha": git_sha,
-            "project": PROJECT,
-            "target_duration_s": args.duration,
-            "duration_s": round(elapsed_total, 2),
-            "writers": args.writers,
-            "batch_size": args.batch_size,
-            "chaos_interval_s": args.chaos_interval,
-            "acked_writes": len(expected_keys),
-            "avg_write_rps": round(len(expected_keys) / max(0.001, elapsed_total), 2),
-            "write_p50_ms": round(p50, 2),
-            "write_p95_ms": round(p95, 2),
-            "verified_keys": len(verified),
-            "missing_keys": missing,
-            "reader_verified_keys": len(final_reader_seen),
-            "reader_missing_keys": reader_missing,
-            "chaos_injected": len(chaos_events),
-            "chaos_recovered": sum(1 for e in chaos_events if e["status"] == "recovered"),
-            "chaos_failures": sum(1 for e in chaos_events if e["status"] != "recovered"),
-            "chaos_events": chaos_events,
-            "tail_throughput_ratio": round(tail_ratio, 3),
-            "peak_rss_mb": round(peak_rss, 2),
-            "max_rss_growth_mb": round(max_growth, 2),
-        }
+        final_p50, final_p95 = latencies.percentiles()
+        return _build_summary(
+            git_sha=git_sha,
+            args=args,
+            elapsed_total=elapsed_total,
+            acked_writes=acked_total,
+            p50=final_p50,
+            p95=final_p95,
+            interval_counts=interval_counts,
+            rss_baseline=rss_baseline,
+            rss_peak=rss_peak,
+            chaos_events=chaos_events,
+            verified_keys=verified.count(),
+            missing_keys=missing,
+            reader_verified_keys=final_reader_seen.count(),
+            reader_missing_keys=reader_missing,
+            interrupted=interrupted.is_set(),
+        )
     finally:
         if not args.keep_up:
             subprocess.run(["docker", "compose", "-f", COMPOSE, "down", "-v", "--remove-orphans"], env=_compose_env(), capture_output=True)
@@ -545,7 +830,10 @@ def main() -> int:
     ap.add_argument("--writers", type=int, default=4)
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--payload-bytes", type=int, default=256)
+    ap.add_argument("--target-rps", type=float, default=0.0, help="Target total records/sec across all writers (0 = unthrottled)")
+    ap.add_argument("--progress-interval", type=float, default=60.0, help="Seconds between live progress lines")
     ap.add_argument("--no-build", action="store_true")
+    ap.add_argument("--prune-build-cache", action="store_true", help="Run `docker builder prune -af` after building the image")
     ap.add_argument("--keep-up", action="store_true")
     ap.add_argument("--report-json", type=Path, default=None)
     ap.add_argument("--report-md", type=Path, default=None)
@@ -556,14 +844,8 @@ def main() -> int:
     summary["passed"] = passed
     summary["failures"] = failures
 
-    md = render_markdown_report(summary, passed, failures)
-    if args.report_json:
-        args.report_json.parent.mkdir(parents=True, exist_ok=True)
-        args.report_json.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    if args.report_md:
-        args.report_md.parent.mkdir(parents=True, exist_ok=True)
-        args.report_md.write_text(md, encoding="utf-8")
-    print(md)
+    md = _write_reports(args, summary, passed, failures)
+    print(md, flush=True)
     return 0 if passed else 1
 
 

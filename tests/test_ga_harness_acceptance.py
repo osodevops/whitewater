@@ -55,6 +55,7 @@ class GaHarnessAcceptanceTests(unittest.TestCase):
     def test_soak_gate_fails_on_data_loss_chaos_failure_or_rss_leak(self):
         mod = _load("scripts/soak-chaos-gate.py", "soak_chaos_gate")
         bad = {
+            "interrupted": True,
             "acked_writes": 1000,
             "missing_keys": 3,
             "reader_missing_keys": 1,
@@ -64,7 +65,46 @@ class GaHarnessAcceptanceTests(unittest.TestCase):
         }
         ok, failures = mod.evaluate_gate(bad)
         self.assertFalse(ok)
-        self.assertEqual(len(failures), 5)
+        self.assertEqual(len(failures), 6)
+
+    def test_key_bitset_tracks_exact_membership_and_missing_counts(self):
+        mod = _load("scripts/soak-chaos-gate.py", "soak_chaos_gate")
+        expected = mod.KeyBitset(4)
+        self.assertEqual(expected.mark_range(0, 0, 64), 64)
+        self.assertEqual(expected.mark_range(2, 1000, 128), 128)
+        # Re-marking the same range is idempotent.
+        self.assertEqual(expected.mark_range(0, 0, 64), 0)
+        self.assertEqual(expected.count(), 192)
+
+        observed = mod.KeyBitset(4)
+        for seq in range(64):
+            self.assertTrue(observed.mark_key(f"w0-k{seq:07d}"))
+        for seq in range(1000, 1125):
+            self.assertTrue(observed.mark_key(f"w2-k{seq:07d}"))
+        # Out-of-range / malformed keys are safely ignored.
+        self.assertFalse(observed.mark_key("invalid-key"))
+        self.assertFalse(observed.mark_key("w9-k0000001"))
+        self.assertEqual(observed.count(), 189)
+        self.assertEqual(expected.missing_from(observed), 3)
+
+        cloned = observed.clone()
+        for seq in range(1125, 1128):
+            cloned.mark_key(f"w2-k{seq:07d}")
+        self.assertEqual(expected.missing_from(cloned), 0)
+        # Original was not mutated by clone update.
+        self.assertEqual(expected.missing_from(observed), 3)
+
+    def test_latency_reservoir_caps_memory_and_reports_percentiles(self):
+        mod = _load("scripts/soak-chaos-gate.py", "soak_chaos_gate")
+        res = mod.LatencyReservoir(max_samples=100, seed=42)
+        for i in range(1, 5001):
+            res.add(float(i))
+        self.assertEqual(res.sample_count, 100)
+        self.assertEqual(res.total_seen, 5000)
+        p50, p95 = res.percentiles()
+        self.assertGreater(p50, 1000.0)
+        self.assertLess(p50, 4000.0)
+        self.assertGreater(p95, p50)
 
     def test_mixed_version_upgrade_has_true_distinct_old_gate(self):
         src = (ROOT / "scripts" / "test-mixed-version-upgrade.py").read_text("utf-8")
@@ -84,6 +124,9 @@ class GaHarnessAcceptanceTests(unittest.TestCase):
         self.assertIn("soak-chaos-gate.py", soak)
         self.assertIn("workflow_dispatch:", soak)
         self.assertIn("schedule:", soak)
+        self.assertIn("--target-rps", soak)
+        self.assertIn("--prune-build-cache", soak)
+        self.assertIn("GITHUB_STEP_SUMMARY", soak)
 
 
 if __name__ == "__main__":

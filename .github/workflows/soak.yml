@@ -22,27 +22,53 @@ on:
         description: "Records per append batch"
         required: false
         default: "64"
+      target_rps:
+        description: "Target total records/sec across all writers (0 = unthrottled; 400 keeps 2-4h disk & scan bounded on ubuntu-latest)"
+        required: false
+        default: "400"
 
 jobs:
   soak-chaos:
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 330
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Reclaim Docker disk space
+      - name: Reclaim runner & Docker disk space
         run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/share/swift || true
           docker system prune --all --volumes --force || true
           docker system df
+          df -h /
       - name: Run gated soak & chaos harness
         run: |
-          DURATION="${{ github.event.inputs.duration_seconds || (github.event_name == 'schedule' && '14400' || '1800') }}"
+          DURATION="${{ github.event.inputs.duration_seconds || (github.event_name == 'schedule' && '14400' || '7200') }}"
           CHAOS="${{ github.event.inputs.chaos_interval_seconds || '300' }}"
           WRITERS="${{ github.event.inputs.writers || '4' }}"
           BATCH="${{ github.event.inputs.batch_size || '64' }}"
-          python3 scripts/soak-chaos-gate.py             --duration "$DURATION"             --chaos-interval "$CHAOS"             --writers "$WRITERS"             --batch-size "$BATCH"             --report-json soak-report.json             --report-md soak-report.md
+          TARGET_RPS="${{ github.event.inputs.target_rps || '400' }}"
+          python3 -u scripts/soak-chaos-gate.py \
+            --duration "$DURATION" \
+            --chaos-interval "$CHAOS" \
+            --writers "$WRITERS" \
+            --batch-size "$BATCH" \
+            --target-rps "$TARGET_RPS" \
+            --prune-build-cache \
+            --report-json soak-report.json \
+            --report-md soak-report.md
+      - name: Publish soak summary to job page
+        if: always()
+        run: |
+          if [ -f soak-report.md ]; then
+            cat soak-report.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "## Soak & Chaos Report Missing" >> "$GITHUB_STEP_SUMMARY"
+            echo "The harness exited before writing \`soak-report.md\`." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          df -h /
       - name: Upload soak & chaos report
         if: always()
         uses: actions/upload-artifact@v4
