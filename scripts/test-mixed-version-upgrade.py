@@ -56,6 +56,10 @@ def image_id(ref: str) -> str | None:
 
 def build_image_from_git_ref(git_ref: str, tag: str) -> None:
     import shutil, tempfile
+    if subprocess.run(["git", "cat-file", "-e", f"{git_ref}^{{commit}}"], capture_output=True).returncode != 0:
+        subprocess.run(["git", "fetch", "--no-tags", "origin", git_ref], capture_output=True)
+        if subprocess.run(["git", "cat-file", "-e", f"{git_ref}^{{commit}}"], capture_output=True).returncode != 0:
+            subprocess.run(["git", "fetch", "--unshallow"], capture_output=True)
     tmp = tempfile.mkdtemp(prefix="ww-old-ref-")
     try:
         arch = subprocess.run(["git", "archive", git_ref], capture_output=True, check=True)

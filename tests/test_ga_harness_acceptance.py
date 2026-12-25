@@ -78,6 +78,8 @@ class GaHarnessAcceptanceTests(unittest.TestCase):
         verify = (ROOT / ".github" / "workflows" / "verify.yml").read_text("utf-8")
         self.assertIn("WHITEWATER_REQUIRE_DISTINCT_OLD", verify)
         self.assertIn("WHITEWATER_OLD_REF", verify)
+        self.assertIn("&& '0' || '1'", verify)
+        self.assertNotIn("&& 0 || 1", verify)
         soak = (ROOT / ".github" / "workflows" / "soak.yml").read_text("utf-8")
         self.assertIn("soak-chaos-gate.py", soak)
         self.assertIn("workflow_dispatch:", soak)
